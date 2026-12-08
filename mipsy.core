@@ -1,0 +1,53 @@
+CAPI=2:
+name: ::mipsy:0.1.0
+description: who knows
+
+filesets:
+  # Synthesizable RTL. tests/harness.py reads this list for cocotb simulation,
+  # so the source list lives only here.
+  rtl:
+    files:
+      - rtl/blinky.vhd
+    file_type: vhdlSource-2008
+
+  ulx3s_rtl:
+    files:
+      - targets/ulx3s/ulx3s_top.vhd
+    file_type: vhdlSource-2008
+
+  ulx3s_constraints:
+    files:
+      - targets/ulx3s/ulx3s.lpf
+    file_type: LPF
+
+generators:
+  ghdl_synth:
+    interpreter: python3
+    command: scripts/ghdl_synth.py
+    description: Synthesize VHDL filesets with GHDL + yosys into a JSON netlist
+
+generate:
+  ulx3s_netlist:
+    generator: ghdl_synth
+    parameters:
+      core: mipsy.core
+      filesets: [rtl, ulx3s_rtl]
+      top: ulx3s_top
+      arch: ecp5
+      std: "08"
+
+targets:
+  default:
+    filesets: [rtl]
+  # The ULX3S comes as 12F/25F/45F/85F: change --85k to match your board.
+  ulx3s:
+    description: ULX3S bitstream via GHDL + yosys (generator), nextpnr-ecp5 and ecppack
+    filesets: [ulx3s_constraints]
+    generate: [ulx3s_netlist]
+    toplevel: ulx3s_top
+    flow: generic
+    flow_options:
+      tool: ecppack
+      frontends: [nextpnr]
+      arch: ecp5
+      nextpnr_options: [--85k, --package, CABGA381]

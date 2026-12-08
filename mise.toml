@@ -1,0 +1,6 @@
+[tools]
+python = "3.12"
+
+[env]
+# Keep the pipenv virtualenv at ./.venv so editors (Pylance/pyright) find it.
+PIPENV_VENV_IN_PROJECT = "1"

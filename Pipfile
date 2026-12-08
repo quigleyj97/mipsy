@@ -1,0 +1,15 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+fusesoc = "*"
+cocotb = ">=2.0"
+# copra is not on PyPI yet; `pipenv lock` pins the commit.
+copra = {git = "https://github.com/cocotb/copra.git", ref = "main"}
+pytest = "*"
+pyyaml = "*"
+
+[requires]
+python_version = "3.12"
