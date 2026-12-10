@@ -1,0 +1,131 @@
+# Overview
+
+The MIPS processor is a multistage pipelined RISC CPU with a large register
+file, used in a variety of applications from scientific computing to 3d
+rendering and video games. It now lives on mainly in embedded and rad-hard
+applications, but remains of academic interest for it's simplicity and
+conceptual similarity to modern superscalar architectures like ARM64.
+
+## Instruction Pipeline
+
+The instruction pipeline is divided into 5 sequential steps:
+
+1. Fetch
+2. Decode
+3. Execute
+4. Memory
+5. Write-back
+
+### Fetch
+
+The fetch stage is rather self-explanatory, this is when the CPU reads the
+instruction into the decoder from the instruction cache. This is based on the
+program counter, and the cache is populated from main memory.
+
+### Decode
+
+In this stage, the instruction opcode is decoded into individual control signals
+that direct the rest of the CPU's components, such as which operation the ALU is
+supposed to execute or which register is supposed to latch in a value.
+
+### Execute
+
+This is where instructions are actually executed in the ALU. The ALU is fed from
+the decode (for immediate mode arguments) and from any selected registers, if
+applicable, and the result is made available to the next stage
+
+### Memory
+
+Updates to the write-through data cache are made here, if relevant, storing
+the result of an instruction or reading a cached memory address to provide to
+the next stage.
+
+### Write-back
+
+The result of the instruction's execution or memory stage (depending on the
+instruction) is written back to the register file here.
+
+## Register file
+
+The MIPS R2000, implemented in this project, has 32 32-bit registers. These
+registers are:
+
+| Register Index   | Symbolic Name | Description                |
+| --               | --            | --                         |
+| `0`              | `zero`        | Hardwired to all 0s        |
+| `1`              | `at`          | Reserved for the assembler |
+| `2`              | `v0`          | Result register 1          |
+| `3`              | `v1`          | Result register 2          |
+| `4`              | `a0`          | Argument register 1        |
+| `5`              | `a1`          | Argument register 2        |
+| `6`              | `a2`          | Argument register 3        |      
+| `7`              | `a3`          | Argument register 4        |
+| `8`              | `t0`          | Temporary register 0       |
+| `9`              | `t1`          | Temporary register 1       |
+| `10`             | `t2`          | Temporary register 2       |
+| `11`             | `t3`          | Temporary register 3       |
+| `12`             | `t4`          | Temporary register 4       |
+| `13`             | `t5`          | Temporary register 5       |
+| `14`             | `t6`          | Temporary register 6       |
+| `15`             | `t7`          | Temporary register 7       |
+| `16`             | `s0`          | Saved register 0           |
+| `17`             | `s1`          | Saved register 1           |
+| `18`             | `s2`          | Saved register 2           |
+| `19`             | `s3`          | Saved register 3           |
+| `20`             | `s4`          | Saved register 4           |
+| `21`             | `s5`          | Saved register 5           |
+| `22`             | `s6`          | Saved register 6           |
+| `23`             | `s7`          | Saved register 7           |
+| `24`             | `t8`          | Temporary register 8       |
+| `25`             | `t9`          | Temporary register 9       |
+| `26`             | `k0`          | Kernel register 0          |
+| `27`             | `k1`          | Kernel register 1          |
+| `28`             | `gp`          | Global data pointer        |
+| `29`             | `sp`          | Stack pointer              |
+| `30`             | `fp`          | Frame pointer              |
+| `31`             | `ra`          | Return address register    |
+
+### Special purpose registers
+
+| Symbolic Name | Description                |
+| --            | --                         |
+| `HI`          | Multiplier high register   |
+| `LO`          | Multiplier low register    |
+| `PC`          | Program counter.           |
+
+## Opcodes
+
+Opcodes for the MIPS ISA are sorted into three categories:
+
+ - Immediate mode instructions
+ - Jump instructions
+ - Register instructions
+
+### Immediate mode instructions
+
+Immediate mode instructions include a 16-bit word that's meant to supply a hard-
+coded argument for an opcode. They are laid out thusly:
+
+| 31...26 | 25...21 | 20...16 | 15...0 |
+| --      | --      | --      | --     |
+| `op`    | `rs`    | `rt`    | `imm`  | 
+
+### Jump instructions
+
+Jump instructions are for jumps, and are laid out like this:
+
+
+| 31...26 | 25...0            |
+| --      | --                |
+| `op`    | target address    |
+
+### Register instructions
+
+Register instructions are for anything that affects or changes a register,
+including all the ALU instructions. They are laid out like this:
+
+
+| 31...26 | 25...21 | 20...16 | 15...11 | 10...6 | 5...0 |
+| --      | --      | --      | --      | --     | --    |
+| `op`    | `rs`    | `rt`    | `rd`    | `re`   | `func`|
+
