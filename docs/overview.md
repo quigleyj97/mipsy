@@ -95,13 +95,15 @@ registers are:
 
 ## Opcodes
 
-Opcodes for the MIPS ISA are sorted into three categories:
+### Opcode formats
+
+Opcodes for the MIPS ISA come in 3 different formats:
 
  - Immediate mode instructions
  - Jump instructions
  - Register instructions
 
-### Immediate mode instructions
+#### Immediate mode format
 
 Immediate mode instructions include a 16-bit word that's meant to supply a hard-
 coded argument for an opcode. They are laid out thusly:
@@ -110,7 +112,7 @@ coded argument for an opcode. They are laid out thusly:
 | --      | --      | --      | --     |
 | `op`    | `rs`    | `rt`    | `imm`  | 
 
-### Jump instructions
+#### Jump format
 
 Jump instructions are for jumps, and are laid out like this:
 
@@ -119,7 +121,7 @@ Jump instructions are for jumps, and are laid out like this:
 | --      | --                |
 | `op`    | target address    |
 
-### Register instructions
+#### Register format
 
 Register instructions are for anything that affects or changes a register,
 including all the ALU instructions. They are laid out like this:
@@ -129,3 +131,37 @@ including all the ALU instructions. They are laid out like this:
 | --      | --      | --      | --      | --     | --    |
 | `op`    | `rs`    | `rt`    | `rd`    | `re`   | `func`|
 
+### Instruction types
+
+#### Load/Store
+
+L/S instructions operate on main memory, and can move data between memory and
+registers. They cannot execute logic. All L/S instructions are in the Immediate
+format.
+
+#### Computational
+
+Computational instructions tell the CPU to perform some calculation in the ALU,
+such as logical shifts or addition. They can be in either Immediate or Register
+formats.
+
+#### Jump/Branch
+
+Jump instructions can take either the Immediate format, where they represent a
+jump to an address calculated from the PC and a 26-bit relative address, or in
+the Register format, where a register specifies an absolute 32-bit address to
+jump to. Branch instructions are in the Immediate format, and take a relative
+16-bit address to jump to.
+
+#### Coprocessor instructions
+
+Coprocessor instructions are frequently given mnemonics ending in `z`, like
+`MTCz`, with `z` standing for one of 4 coprocessors targetted. These
+instructions target a specific coprocessor and can be used to interface with
+them. Coprocessors higher than 0 are not guaranteed to be available on any
+given MIPS system. Coprocessor 0 is always the System Control Coprocessor, and
+is hosted on the same chip.
+
+#### Special instructions
+
+These are Register type instructions for syscalls and breakpoints.
