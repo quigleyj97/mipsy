@@ -30,11 +30,13 @@ architecture rtl of mips_core is
     type execute_stage_t is record
         valid: std_ulogic;
         pc: word_t;
-        rs: register_address_t;
-        rt: register_address_t;
         write_register: register_address_t;
         rs_value: word_t;
         rt_value: word_t;
+        rs_from_memory: std_ulogic;
+        rt_from_memory: std_ulogic;
+        rs_from_writeback: std_ulogic;
+        rt_from_writeback: std_ulogic;
         immediate: word_t;
         shift_amount: register_address_t;
         alu_control: alu_op_t;
@@ -54,11 +56,13 @@ architecture rtl of mips_core is
     constant EXECUTE_BUBBLE: execute_stage_t := (
         valid => '0',
         pc => (others => '0'),
-        rs => (others => '0'),
-        rt => (others => '0'),
         write_register => (others => '0'),
         rs_value => (others => '0'),
         rt_value => (others => '0'),
+        rs_from_memory => '0',
+        rt_from_memory => '0',
+        rs_from_writeback => '0',
+        rt_from_writeback => '0',
         immediate => (others => '0'),
         shift_amount => (others => '0'),
         alu_control => ALU_ADD,
@@ -77,21 +81,17 @@ architecture rtl of mips_core is
 
     type memory_stage_t is record
         valid: std_ulogic;
-        pc: word_t;
         write_register: register_address_t;
         execute_result: word_t;
         rt_value: word_t;
-        result_source: result_source_t;
         memory_operation: memory_operation_t;
     end record;
 
     constant MEMORY_BUBBLE: memory_stage_t := (
         valid => '0',
-        pc => (others => '0'),
         write_register => (others => '0'),
         execute_result => (others => '0'),
         rt_value => (others => '0'),
-        result_source => RESULT_ALU,
         memory_operation => MEMORY_NONE
     );
 
@@ -144,6 +144,8 @@ architecture rtl of mips_core is
     signal id_rs_value: word_t;
     signal id_rt_value: word_t;
     signal id_needs_operands_now: boolean;
+    signal id_reads_register_written_by_execute: boolean;
+    signal id_reads_load_in_memory: boolean;
     signal id_stall: boolean;
     signal id_branch_taken: boolean;
     signal id_redirect: boolean;
@@ -183,6 +185,7 @@ architecture rtl of mips_core is
     signal boot_exception_vectors: std_ulogic;
 
     signal mem: memory_stage_t;
+    signal mem_is_load: boolean;
     signal mem_load_result: word_t;
     signal mem_result: word_t;
 
@@ -204,6 +207,14 @@ architecture rtl of mips_core is
             return stage_write_data;
         end if;
         return register_value;
+    end function;
+
+    function matches(register_address: register_address_t; stage_write_register: register_address_t) return std_ulogic is
+    begin
+        if stage_write_register /= "00000" and stage_write_register = register_address then
+            return '1';
+        end if;
+        return '0';
     end function;
 begin
 
@@ -265,17 +276,22 @@ begin
             write_data => wb.write_data
         );
 
-    id_rs_value <= forward(id_rs, regfile_rs_value, mem.write_register, mem_result);
-    id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem_result);
+    id_rs_value <= forward(id_rs, regfile_rs_value, mem.write_register, mem.execute_result);
+    id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem.execute_result);
 
     id_is_control_transfer <= '1' when id_branch_condition /= BRANCH_NONE or id_jump_kind /= JUMP_NONE else '0';
     id_needs_operands_now <= id_branch_condition /= BRANCH_NONE or id_jump_kind = JUMP_REGISTER;
     id_uses_hi_lo <= id_muldiv_operation /= MULDIV_NONE
                      or id_result_source = RESULT_HI or id_result_source = RESULT_LO;
+    id_reads_register_written_by_execute <= ex.write_register /= "00000"
+                                            and ((id_reads_rs = '1' and ex.write_register = id_rs)
+                                                 or (id_reads_rt = '1' and ex.write_register = id_rt));
+    id_reads_load_in_memory <= mem_is_load and mem.write_register /= "00000"
+                               and ((id_reads_rs = '1' and mem.write_register = id_rs)
+                                    or (id_reads_rt = '1' and mem.write_register = id_rt));
     id_stall <= id_valid = '1' and (
-                    (id_needs_operands_now and ex.write_register /= "00000"
-                     and ((id_reads_rs = '1' and ex.write_register = id_rs)
-                          or (id_reads_rt = '1' and ex.write_register = id_rt)))
+                    (id_reads_register_written_by_execute and (id_needs_operands_now or is_load(ex.memory_operation)))
+                    or (id_needs_operands_now and id_reads_load_in_memory)
                     or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE)));
 
     process(all)
@@ -307,11 +323,13 @@ begin
                 ex <= (
                     valid => '1',
                     pc => id_pc,
-                    rs => id_rs,
-                    rt => id_rt,
                     write_register => id_write_register,
                     rs_value => id_rs_value,
                     rt_value => id_rt_value,
+                    rs_from_memory => matches(id_rs, ex.write_register),
+                    rt_from_memory => matches(id_rt, ex.write_register),
+                    rs_from_writeback => matches(id_rs, mem.write_register),
+                    rt_from_writeback => matches(id_rt, mem.write_register),
                     immediate => id_immediate,
                     shift_amount => id_shift_amount,
                     alu_control => id_alu_control,
@@ -331,8 +349,12 @@ begin
         end if;
     end process;
 
-    ex_rs_value <= forward(ex.rs, ex.rs_value, mem.write_register, mem_result);
-    ex_rt_value <= forward(ex.rt, ex.rt_value, mem.write_register, mem_result);
+    ex_rs_value <= mem.execute_result when ex.rs_from_memory = '1' else
+                   wb.write_data when ex.rs_from_writeback = '1' else
+                   ex.rs_value;
+    ex_rt_value <= mem.execute_result when ex.rt_from_memory = '1' else
+                   wb.write_data when ex.rt_from_writeback = '1' else
+                   ex.rt_value;
     ex_operand_b <= ex.immediate when ex.operand_b_is_immediate = '1' else ex_rt_value;
     ex_shift_control <= ex_rs_value(4 downto 0) when ex.shift_amount_from_rs = '1' else ex.shift_amount;
 
@@ -449,6 +471,7 @@ begin
         hi when RESULT_HI,
         lo when RESULT_LO,
         cop0_read_data when RESULT_COP0,
+        std_ulogic_vector(unsigned(ex.pc) + 8) when RESULT_LINK,
         ex_alu_result when others;
 
     data_address <= ex_alu_result;
@@ -463,11 +486,9 @@ begin
             else
                 mem <= (
                     valid => '1',
-                    pc => ex.pc,
                     write_register => ex.write_register,
                     execute_result => ex_execute_result,
                     rt_value => ex_rt_value,
-                    result_source => ex.result_source,
                     memory_operation => ex.memory_operation
                 );
             end if;
@@ -487,10 +508,8 @@ begin
             address_error => open
         );
 
-    with mem.result_source select mem_result <=
-        mem_load_result when RESULT_MEMORY,
-        std_ulogic_vector(unsigned(mem.pc) + 8) when RESULT_LINK,
-        mem.execute_result when others;
+    mem_is_load <= is_load(mem.memory_operation);
+    mem_result <= mem_load_result when mem_is_load else mem.execute_result;
 
     process(clk)
     begin
