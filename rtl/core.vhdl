@@ -183,6 +183,15 @@ architecture rtl of mips_core is
     signal kernel_mode: std_ulogic;
     signal cop0_usable: std_ulogic;
     signal boot_exception_vectors: std_ulogic;
+    signal entry_high: word_t;
+    signal entry_low: word_t;
+    signal tlb_index: std_ulogic_vector(5 downto 0);
+    signal tlb_write_enable: std_ulogic;
+    signal tlb_write_index: std_ulogic_vector(5 downto 0);
+    signal tlb_read_entry_high: word_t;
+    signal tlb_read_entry_low: word_t;
+    signal probe_hit: std_ulogic;
+    signal probe_index: std_ulogic_vector(5 downto 0);
 
     signal mem: memory_stage_t;
     signal mem_is_load: boolean;
@@ -462,7 +471,30 @@ begin
             interrupt_requested => interrupt_requested,
             kernel_mode => kernel_mode,
             cop0_usable => cop0_usable,
-            boot_exception_vectors => boot_exception_vectors
+            boot_exception_vectors => boot_exception_vectors,
+            entry_high => entry_high,
+            entry_low => entry_low,
+            tlb_index => tlb_index,
+            tlb_write_enable => tlb_write_enable,
+            tlb_write_index => tlb_write_index,
+            tlb_read_entry_high => tlb_read_entry_high,
+            tlb_read_entry_low => tlb_read_entry_low,
+            probe_hit => probe_hit,
+            probe_index => probe_index
+        );
+
+    u_tlb: entity work.mips_tlb
+        port map(
+            clk => clk,
+            tlb_write_enable => tlb_write_enable,
+            tlb_write_index => tlb_write_index,
+            entry_high => entry_high,
+            entry_low => entry_low,
+            tlb_index => tlb_index,
+            tlb_read_entry_high => tlb_read_entry_high,
+            tlb_read_entry_low => tlb_read_entry_low,
+            probe_hit => probe_hit,
+            probe_index => probe_index
         );
 
     ex_starts_muldiv <= '1' when ex_commits = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';

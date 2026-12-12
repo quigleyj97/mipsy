@@ -24,13 +24,26 @@ entity mips_cop0 is
         interrupt_requested: out std_ulogic;
         kernel_mode: out std_ulogic;
         cop0_usable: out std_ulogic;
-        boot_exception_vectors: out std_ulogic
+        boot_exception_vectors: out std_ulogic;
+        entry_high: out std_ulogic_vector(31 downto 0);
+        entry_low: out std_ulogic_vector(31 downto 0);
+        tlb_index: out std_ulogic_vector(5 downto 0);
+        tlb_write_enable: out std_ulogic;
+        tlb_write_index: out std_ulogic_vector(5 downto 0);
+        tlb_read_entry_high: in std_ulogic_vector(31 downto 0);
+        tlb_read_entry_low: in std_ulogic_vector(31 downto 0);
+        probe_hit: in std_ulogic;
+        probe_index: in std_ulogic_vector(5 downto 0)
     );
 end entity;
 
 architecture rtl of mips_cop0 is
     constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F040FF3F";
     constant STATUS_AT_RESET: std_ulogic_vector(31 downto 0) := x"00400000";
+    constant ENTRY_HIGH_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"FFFFFFC0";
+    constant ENTRY_LOW_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"FFFFFF00";
+    constant FIRST_RANDOM_INDEX: unsigned(5 downto 0) := to_unsigned(63, 6);
+    constant LAST_RANDOM_INDEX: unsigned(5 downto 0) := to_unsigned(8, 6);
 
     signal status_register: std_ulogic_vector(31 downto 0);
     signal software_interrupts: std_ulogic_vector(1 downto 0);
@@ -41,6 +54,13 @@ architecture rtl of mips_cop0 is
     signal bad_virtual_address_register: std_ulogic_vector(31 downto 0);
     signal pending_interrupts: std_ulogic_vector(7 downto 0);
     signal cause_register: std_ulogic_vector(31 downto 0);
+    signal index_register: std_ulogic_vector(5 downto 0);
+    signal probe_failure: std_ulogic;
+    signal random_index: unsigned(5 downto 0);
+    signal entry_high_register: std_ulogic_vector(31 downto 0);
+    signal entry_low_register: std_ulogic_vector(31 downto 0);
+    signal page_table_base: std_ulogic_vector(10 downto 0);
+    signal bad_virtual_page_number: std_ulogic_vector(18 downto 0);
 begin
 
     pending_interrupts <= hardware_interrupts & software_interrupts;
@@ -49,6 +69,11 @@ begin
                       & pending_interrupts & '0' & cause_exception_code & "00";
 
     with register_address select read_data <=
+        probe_failure & 17x"0" & index_register & x"00" when COP0_REGISTER_INDEX,
+        18x"0" & std_ulogic_vector(random_index) & x"00" when COP0_REGISTER_RANDOM,
+        entry_low_register when COP0_REGISTER_ENTRY_LOW,
+        page_table_base & bad_virtual_page_number & "00" when COP0_REGISTER_CONTEXT,
+        entry_high_register when COP0_REGISTER_ENTRY_HIGH,
         bad_virtual_address_register when COP0_REGISTER_BAD_VIRTUAL_ADDRESS,
         status_register when COP0_REGISTER_STATUS,
         cause_register when COP0_REGISTER_CAUSE,
@@ -63,6 +88,25 @@ begin
     cop0_usable <= not status_register(1) or status_register(28);
     boot_exception_vectors <= status_register(22);
 
+    entry_high <= entry_high_register;
+    entry_low <= entry_low_register;
+    tlb_index <= index_register;
+    tlb_write_enable <= '1' when operation_enable = '1'
+                                 and (cop0_operation = COP0_TLBWI or cop0_operation = COP0_TLBWR)
+                        else '0';
+    tlb_write_index <= std_ulogic_vector(random_index) when cop0_operation = COP0_TLBWR else index_register;
+
+    process(clk)
+    begin
+        if rising_edge(clk) then
+            if reset = '1' or random_index = LAST_RANDOM_INDEX then
+                random_index <= FIRST_RANDOM_INDEX;
+            else
+                random_index <= random_index - 1;
+            end if;
+        end if;
+    end process;
+
     process(clk)
     begin
         if rising_edge(clk) then
@@ -74,6 +118,12 @@ begin
                 cause_coprocessor <= "00";
                 exception_program_counter_register <= (others => '0');
                 bad_virtual_address_register <= (others => '0');
+                index_register <= (others => '0');
+                probe_failure <= '0';
+                entry_high_register <= (others => '0');
+                entry_low_register <= (others => '0');
+                page_table_base <= (others => '0');
+                bad_virtual_page_number <= (others => '0');
             elsif exception_taken = '1' then
                 status_register(5 downto 0) <= status_register(3 downto 0) & "00";
                 cause_exception_code <= exception_code;
@@ -93,11 +143,27 @@ begin
                                 software_interrupts <= write_data(9 downto 8);
                             when COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER =>
                                 exception_program_counter_register <= write_data;
+                            when COP0_REGISTER_INDEX =>
+                                index_register <= write_data(13 downto 8);
+                            when COP0_REGISTER_ENTRY_LOW =>
+                                entry_low_register <= write_data and ENTRY_LOW_WRITABLE_BITS;
+                            when COP0_REGISTER_CONTEXT =>
+                                page_table_base <= write_data(31 downto 21);
+                            when COP0_REGISTER_ENTRY_HIGH =>
+                                entry_high_register <= write_data and ENTRY_HIGH_WRITABLE_BITS;
                             when others =>
                                 null;
                         end case;
                     when COP0_RFE =>
                         status_register(3 downto 0) <= status_register(5 downto 2);
+                    when COP0_TLBR =>
+                        entry_high_register <= tlb_read_entry_high;
+                        entry_low_register <= tlb_read_entry_low;
+                    when COP0_TLBP =>
+                        probe_failure <= not probe_hit;
+                        if probe_hit = '1' then
+                            index_register <= probe_index;
+                        end if;
                     when others =>
                         null;
                 end case;

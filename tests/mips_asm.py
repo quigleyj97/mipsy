@@ -21,6 +21,8 @@ IMMEDIATE_OPCODES = {
 
 JUMP_OPCODES = {"j": 0x02, "jal": 0x03}
 
+COP0_FUNCTION_CODES = {"tlbr": 0x01, "tlbwi": 0x02, "tlbwr": 0x06, "tlbp": 0x08, "rfe": 0x10}
+
 
 def r_type(function_code: int, rd: int = 0, rs: int = 0, rt: int = 0, shift_amount: int = 0) -> int:
     return (rs & 31) << 21 | (rt & 31) << 16 | (rd & 31) << 11 | (shift_amount & 31) << 6 | function_code
@@ -46,8 +48,8 @@ def mtc0(rt: int, rd: int) -> int:
     return 0x10 << 26 | 0x04 << 21 | (rt & 31) << 16 | (rd & 31) << 11
 
 
-def rfe() -> int:
-    return 0x10 << 26 | 1 << 25 | 0x10
+def cop0_function(mnemonic: str) -> int:
+    return 0x10 << 26 | 1 << 25 | COP0_FUNCTION_CODES[mnemonic]
 
 
 REGISTER_NAMES = [
@@ -146,8 +148,8 @@ def encode(mnemonic: str, operands: list[str], pc: int, labels: dict[str, int]) 
         return mfc0(register(operands[0]), register(operands[1]))
     if mnemonic == "mtc0":
         return mtc0(register(operands[0]), register(operands[1]))
-    if mnemonic == "rfe":
-        return rfe()
+    if mnemonic in COP0_FUNCTION_CODES:
+        return cop0_function(mnemonic)
     raise ValueError(f"unknown mnemonic {mnemonic!r}")
 
 

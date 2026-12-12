@@ -77,11 +77,15 @@ package mipsy_pkg is
   constant EXCEPTION_RESERVED_INSTRUCTION : exception_kind_t := "011";
   constant EXCEPTION_COPROCESSOR_UNUSABLE : exception_kind_t := "100";
 
-  subtype cop0_operation_t is std_ulogic_vector(1 downto 0);
-  constant COP0_NONE : cop0_operation_t := "00";
-  constant COP0_MFC0 : cop0_operation_t := "01";
-  constant COP0_MTC0 : cop0_operation_t := "10";
-  constant COP0_RFE  : cop0_operation_t := "11";
+  subtype cop0_operation_t is std_ulogic_vector(2 downto 0);
+  constant COP0_NONE  : cop0_operation_t := "000";
+  constant COP0_MFC0  : cop0_operation_t := "001";
+  constant COP0_MTC0  : cop0_operation_t := "010";
+  constant COP0_RFE   : cop0_operation_t := "011";
+  constant COP0_TLBR  : cop0_operation_t := "100";
+  constant COP0_TLBWI : cop0_operation_t := "101";
+  constant COP0_TLBWR : cop0_operation_t := "110";
+  constant COP0_TLBP  : cop0_operation_t := "111";
 
   subtype exception_code_t is std_ulogic_vector(4 downto 0);
   constant EXCEPTION_CODE_INTERRUPT            : exception_code_t := "00000";
@@ -94,7 +98,12 @@ package mipsy_pkg is
   constant EXCEPTION_CODE_OVERFLOW             : exception_code_t := "01100";
 
   subtype cop0_register_t is std_ulogic_vector(4 downto 0);
+  constant COP0_REGISTER_INDEX                     : cop0_register_t := "00000";
+  constant COP0_REGISTER_RANDOM                    : cop0_register_t := "00001";
+  constant COP0_REGISTER_ENTRY_LOW                 : cop0_register_t := "00010";
+  constant COP0_REGISTER_CONTEXT                   : cop0_register_t := "00100";
   constant COP0_REGISTER_BAD_VIRTUAL_ADDRESS       : cop0_register_t := "01000";
+  constant COP0_REGISTER_ENTRY_HIGH                : cop0_register_t := "01010";
   constant COP0_REGISTER_STATUS                    : cop0_register_t := "01100";
   constant COP0_REGISTER_CAUSE                     : cop0_register_t := "01101";
   constant COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER : cop0_register_t := "01110";

@@ -216,11 +216,14 @@ begin
 
             when "010000" =>
                 if instruction(25) = '1' then
-                    if function_field = "010000" then
-                        cop0_operation <= COP0_RFE;
-                    else
-                        reserved_instruction;
-                    end if;
+                    case function_field is
+                        when "000001" => cop0_operation <= COP0_TLBR;
+                        when "000010" => cop0_operation <= COP0_TLBWI;
+                        when "000110" => cop0_operation <= COP0_TLBWR;
+                        when "001000" => cop0_operation <= COP0_TLBP;
+                        when "010000" => cop0_operation <= COP0_RFE;
+                        when others => reserved_instruction;
+                    end case;
                 else
                     case rs is
                         when "00000" =>

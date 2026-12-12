@@ -70,7 +70,7 @@ resume_interrupted:
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
     f"mfc0 $t0, ${cop0_register}\nsw $t0, {COP0_DUMP + 4 * index}($0)"
-    for index, cop0_register in enumerate((8, 12, 13, 14, 15))
+    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15))
 ) + f"""
 sw $0, {HALT_ADDRESS}($0)
 halt: b halt
@@ -367,7 +367,7 @@ async def synchronous_exceptions(dut: DUT) -> None:
         .word 0xfc000000
         .word 0x46000000
         .word 0x4c000000
-        .word 0x42000001
+        .word 0x42000003
         li $s2, 0x4001
         lw $t4, 0($s2)
         lh $t5, 0($s2)
@@ -499,6 +499,146 @@ async def hardware_interrupt(dut: DUT) -> None:
     assert dumped_register(memory, 16) > 5
 
 
+@cocotb.test()
+async def tlb_registers_and_instructions(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s1, 0
+        li $s2, 64
+        lui $s3, 0x1000
+    fill:
+        sll $t0, $s1, 8
+        mtc0 $t0, $0
+        sll $t1, $s1, 12
+        addu $t1, $t1, $s3
+        sll $t2, $s1, 6
+        or $t1, $t1, $t2
+        mtc0 $t1, $10
+        sll $t3, $s1, 14
+        andi $t4, $s1, 15
+        sll $t4, $t4, 8
+        or $t3, $t3, $t4
+        mtc0 $t3, $2
+        tlbwi
+        addiu $s1, $s1, 1
+        bne $s1, $s2, fill
+        nop
+
+        li $t0, 0x500
+        mtc0 $t0, $0
+        tlbr
+        mfc0 $t1, $10
+        sw $t1, 0x4300($0)
+        mfc0 $t1, $2
+        sw $t1, 0x4304($0)
+        li $t0, 0x3f00
+        mtc0 $t0, $0
+        tlbr
+        mfc0 $t1, $10
+        sw $t1, 0x4308($0)
+        mfc0 $t1, $2
+        sw $t1, 0x430c($0)
+
+        li $t0, 0x1000a280
+        mtc0 $t0, $10
+        tlbp
+        mfc0 $t1, $0
+        sw $t1, 0x4310($0)
+        li $t0, 0x1000a2c0
+        mtc0 $t0, $10
+        tlbp
+        mfc0 $t1, $0
+        sw $t1, 0x4314($0)
+        li $t0, 0x1000b000
+        mtc0 $t0, $10
+        tlbp
+        mfc0 $t1, $0
+        sw $t1, 0x4318($0)
+        li $t0, 0x00007000
+        mtc0 $t0, $10
+        tlbp
+        mfc0 $t1, $0
+        sw $t1, 0x431c($0)
+
+        li $t0, -1
+        mtc0 $t0, $0
+        mfc0 $t1, $0
+        sw $t1, 0x4320($0)
+        mtc0 $t0, $2
+        mfc0 $t1, $2
+        sw $t1, 0x4324($0)
+        mtc0 $t0, $4
+        mfc0 $t1, $4
+        sw $t1, 0x4328($0)
+        mtc0 $t0, $10
+        mfc0 $t1, $10
+        sw $t1, 0x432c($0)
+        mtc0 $t0, $1
+        mfc0 $t1, $1
+        srl $t2, $t1, 8
+        sltiu $t3, $t2, 8
+        sw $t3, 0x4330($0)
+        sltiu $t3, $t2, 64
+        sw $t3, 0x4334($0)
+        andi $t3, $t1, 0xff
+        sw $t3, 0x4338($0)
+
+        li $t0, 0x200000c0
+        mtc0 $t0, $10
+        li $t0, 0x12345f00
+        mtc0 $t0, $2
+        mtc0 $0, $0
+        tlbwr
+        mtc0 $0, $2
+        tlbp
+        mfc0 $t1, $0
+        srl $t2, $t1, 8
+        sltiu $t3, $t2, 8
+        sw $t3, 0x4340($0)
+        move $t2, $0
+        srl $t3, $t1, 31
+        sw $t3, 0x4344($0)
+        mtc0 $0, $10
+        tlbr
+        mfc0 $t1, $10
+        sw $t1, 0x4348($0)
+        mfc0 $t1, $2
+        sw $t1, 0x434c($0)
+        mtc0 $0, $0
+
+        li $s1, 112
+        li $s4, 63
+        li $s5, 8
+    sample_random:
+        mfc0 $t1, $1
+        srl $t1, $t1, 8
+        sltu $t2, $t1, $s4
+        beq $t2, $0, not_lower
+        addiu $s1, $s1, -1
+        move $s4, $t1
+    not_lower:
+        sltu $t2, $s5, $t1
+        beq $t2, $0, not_higher
+        nop
+        move $s5, $t1
+    not_higher:
+        bne $s1, $0, sample_random
+        nop
+        sw $s4, 0x4350($0)
+        sw $s5, 0x4354($0)
+        move $t1, $0
+        move $t2, $0
+        move $s4, $0
+        move $s5, $0
+    """)
+    stored = [memory.read(0x4300 + 4 * offset, 4) for offset in range(22)]
+    assert stored[0:4] == [0x1000_5140, 0x0001_4500, 0x1003_FFC0, 0x000F_CF00], [hex(word) for word in stored[0:4]]
+    assert stored[4:8] == [0x0000_0A00, 0x8000_0A00, 0x0000_0B00, 0x8000_0B00], [hex(word) for word in stored[4:8]]
+    assert stored[8:12] == [0x8000_3F00, 0xFFFF_FF00, 0xFFE0_0000, 0xFFFF_FFC0], [hex(word) for word in stored[8:12]]
+    assert stored[12:15] == [0, 1, 0]
+    assert stored[16:20] == [0, 0, 0x2000_00C0, 0x1234_5F00], [hex(word) for word in stored[16:20]]
+    assert stored[20:22] == [8, 63], stored[20:22]
+
+
 PROGRAM_REGISTERS = [register for register in range(1, 32) if register not in (26, 27)]
 
 
@@ -538,12 +678,12 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
         if kind == 2:
             return randomizer.choice(["syscall", "break"])
         if kind == 3:
-            return f".word {randomizer.choice([0xFC000000, 0x4C000000, 0x46000000, 0x42000008])}"
+            return f".word {randomizer.choice([0xFC000000, 0x4C000000, 0x46000000, 0x42000003])}"
         if kind == 4:
             mnemonic = randomizer.choice(["lw", "lh", "lhu", "sw", "sh"])
             return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(1, 0x400, 2)}($0)"
         if kind == 5:
-            return f"mfc0 {random_register()}, ${randomizer.choice([8, 12, 13, 14, 15])}"
+            return f"mfc0 {random_register()}, ${randomizer.choice([0, 2, 4, 8, 10, 12, 13, 14, 15])}"
         if kind == 6:
             return "rfe"
         return f"add {random_register()}, $0, {random_register()}"

@@ -65,6 +65,7 @@ REGIMM_CONDITIONS = {0x00: ("LTZ", False), 0x01: ("GEZ", False), 0x10: ("LTZ", T
 
 MNEMONIC_BY_FUNCTION_CODE = {v: k for k, v in asm.FUNCTION_CODES.items()}
 MNEMONIC_BY_OPCODE = {v: k for k, v in asm.IMMEDIATE_OPCODES.items()} | {v: k for k, v in asm.JUMP_OPCODES.items()}
+COP0_MNEMONIC_BY_FUNCTION_CODE = {v: k for k, v in asm.COP0_FUNCTION_CODES.items()}
 
 
 def sign_extend_16(value: int) -> int:
@@ -122,8 +123,9 @@ def model(word: int) -> Decoded:
 
     if opcode == 0x10:
         if word >> 25 & 1:
-            if function_code == 0x10:
-                decoded.cop0_operation = COP0["RFE"]
+            mnemonic = COP0_MNEMONIC_BY_FUNCTION_CODE.get(function_code)
+            if mnemonic:
+                decoded.cop0_operation = COP0[mnemonic.upper()]
             else:
                 decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
         elif rs == 0:
@@ -180,7 +182,8 @@ def every_mnemonic(randomizer: random.Random) -> list[int]:
     words += [asm.i_type(opcode, random_register(), random_register(), randomizer.getrandbits(16)) for opcode in asm.IMMEDIATE_OPCODES.values()]
     words += [asm.j_type(opcode, randomizer.getrandbits(26)) for opcode in asm.JUMP_OPCODES.values()]
     words += [asm.regimm(name, random_register(), randomizer.getrandbits(16)) for name in asm.REGIMM_CONDITION_CODES]
-    words += [asm.mfc0(random_register(), random_register()), asm.mtc0(random_register(), random_register()), asm.rfe()]
+    words += [asm.mfc0(random_register(), random_register()), asm.mtc0(random_register(), random_register())]
+    words += [asm.cop0_function(mnemonic) for mnemonic in asm.COP0_FUNCTION_CODES]
     return words
 
 

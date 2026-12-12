@@ -14,7 +14,12 @@ EXCEPTION_CODE_RESERVED_INSTRUCTION = 10
 EXCEPTION_CODE_COPROCESSOR_UNUSABLE = 11
 EXCEPTION_CODE_OVERFLOW = 12
 
+COP0_INDEX = 0
+COP0_RANDOM = 1
+COP0_ENTRY_LOW = 2
+COP0_CONTEXT = 4
 COP0_BAD_VIRTUAL_ADDRESS = 8
+COP0_ENTRY_HIGH = 10
 COP0_STATUS = 12
 COP0_CAUSE = 13
 COP0_EXCEPTION_PROGRAM_COUNTER = 14
@@ -26,6 +31,13 @@ GENERAL_EXCEPTION_VECTOR = 0x8000_0080
 BOOT_EXCEPTION_VECTOR = 0xBFC0_0180
 PROCESSOR_ID = 0x0000_0100
 COPROCESSOR_OPCODES = {0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B}
+
+ENTRY_HIGH_WRITABLE_BITS = 0xFFFF_FFC0
+ENTRY_LOW_WRITABLE_BITS = 0xFFFF_FF00
+TLB_ENTRY_COUNT = 64
+FIRST_RANDOM_INDEX = 63
+LAST_RANDOM_INDEX = 8
+TLBR, TLBWI, TLBWR, TLBP, RFE = 0x01, 0x02, 0x06, 0x08, 0x10
 
 
 class Trap(Exception):
@@ -127,6 +139,14 @@ class Machine:
     bad_virtual_address: int = 0
     previous_was_control_transfer: bool = False
     exceptions_taken: int = 0
+    index: int = 0
+    probe_failure: bool = False
+    random_index: int = FIRST_RANDOM_INDEX
+    entry_high: int = 0
+    entry_low: int = 0
+    page_table_base: int = 0
+    bad_virtual_page_number: int = 0
+    tlb: list[tuple[int, int]] = field(default_factory=lambda: [(0, 0)] * TLB_ENTRY_COUNT)
 
     def __post_init__(self) -> None:
         self.next_pc = self.pc + 4
@@ -165,6 +185,7 @@ class Machine:
         in_delay_slot = self.previous_was_control_transfer
         self.previous_was_control_transfer = False
         self.retired += 1
+        self.random_index = FIRST_RANDOM_INDEX if self.random_index == LAST_RANDOM_INDEX else self.random_index - 1
         try:
             if self.interrupt_requested():
                 raise Trap(EXCEPTION_CODE_INTERRUPT)
@@ -195,6 +216,11 @@ class Machine:
 
     def read_cop0(self, register: int) -> int:
         return {
+            COP0_INDEX: int(self.probe_failure) << 31 | self.index << 8,
+            COP0_RANDOM: self.random_index << 8,
+            COP0_ENTRY_LOW: self.entry_low,
+            COP0_CONTEXT: self.page_table_base << 21 | self.bad_virtual_page_number << 2,
+            COP0_ENTRY_HIGH: self.entry_high,
             COP0_BAD_VIRTUAL_ADDRESS: self.bad_virtual_address,
             COP0_STATUS: self.status,
             COP0_CAUSE: self.cause,
@@ -209,6 +235,25 @@ class Machine:
             self.software_interrupts = value >> 8 & 3
         elif register == COP0_EXCEPTION_PROGRAM_COUNTER:
             self.exception_program_counter = value
+        elif register == COP0_INDEX:
+            self.index = value >> 8 & 63
+        elif register == COP0_ENTRY_LOW:
+            self.entry_low = value & ENTRY_LOW_WRITABLE_BITS
+        elif register == COP0_CONTEXT:
+            self.page_table_base = value >> 21
+        elif register == COP0_ENTRY_HIGH:
+            self.entry_high = value & ENTRY_HIGH_WRITABLE_BITS
+
+    def probe(self) -> int | None:
+        page, process_id = self.entry_high >> 12, self.entry_high >> 6 & 63
+        matches = [
+            position
+            for position, (high, low) in enumerate(self.tlb)
+            if high >> 12 == page and (low >> 8 & 1 or high >> 6 & 63 == process_id)
+        ]
+        if len(matches) > 1:
+            raise RuntimeError(f"TLB entries {matches} all match {self.entry_high:#010x}")
+        return matches[0] if matches else None
 
     def check_data_address(self, address: int, size: int, store: bool) -> None:
         if address % size or (self.user_mode and address & 0x8000_0000):
@@ -219,15 +264,27 @@ class Machine:
         rs = (word >> 21) & 31
         rt = (word >> 16) & 31
         rd = (word >> 11) & 31
+        function_code = word & 63
         if word >> 25 & 1:
-            if word & 63 != 0x10:
+            if function_code not in (TLBR, TLBWI, TLBWR, TLBP, RFE):
                 raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
         elif rs not in (0, 4):
             raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
         if not self.cop0_usable:
             raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE)
         if word >> 25 & 1:
-            self.status = self.status & ~0xF | self.status >> 2 & 0xF
+            if function_code == RFE:
+                self.status = self.status & ~0xF | self.status >> 2 & 0xF
+            elif function_code == TLBR:
+                self.entry_high, self.entry_low = self.tlb[self.index]
+            elif function_code in (TLBWI, TLBWR):
+                position = self.index if function_code == TLBWI else self.random_index
+                self.tlb[position] = (self.entry_high, self.entry_low)
+            else:
+                position = self.probe()
+                self.probe_failure = position is None
+                if position is not None:
+                    self.index = position
         elif rs == 0:
             self.set(rt, self.read_cop0(rd))
         else:
