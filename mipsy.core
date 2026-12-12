@@ -13,6 +13,7 @@ filesets:
       - rtl/regfile.vhdl
       - rtl/decoder.vhdl
       - rtl/load_store.vhdl
+      - rtl/core.vhdl
     file_type: vhdlSource-2008
 
   ulx3s_rtl:
