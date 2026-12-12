@@ -18,7 +18,8 @@ entity mips_core is
         data_read_enable: out std_ulogic;
         data_byte_enable: out std_ulogic_vector(3 downto 0);
         data_write_data: out std_ulogic_vector(31 downto 0);
-        data_read_data: in std_ulogic_vector(31 downto 0)
+        data_read_data: in std_ulogic_vector(31 downto 0);
+        hardware_interrupts: in std_ulogic_vector(5 downto 0)
     );
 end entity;
 
@@ -42,6 +43,12 @@ architecture rtl of mips_core is
         result_source: result_source_t;
         memory_operation: memory_operation_t;
         muldiv_operation: muldiv_operation_t;
+        in_delay_slot: std_ulogic;
+        trap_on_overflow: std_ulogic;
+        exception_kind: exception_kind_t;
+        cop0_operation: cop0_operation_t;
+        cop0_register: cop0_register_t;
+        coprocessor_number: std_ulogic_vector(1 downto 0);
     end record;
 
     constant EXECUTE_BUBBLE: execute_stage_t := (
@@ -59,7 +66,13 @@ architecture rtl of mips_core is
         shift_amount_from_rs => '0',
         result_source => RESULT_ALU,
         memory_operation => MEMORY_NONE,
-        muldiv_operation => MULDIV_NONE
+        muldiv_operation => MULDIV_NONE,
+        in_delay_slot => '0',
+        trap_on_overflow => '0',
+        exception_kind => EXCEPTION_NONE,
+        cop0_operation => COP0_NONE,
+        cop0_register => (others => '0'),
+        coprocessor_number => "00"
     );
 
     type memory_stage_t is record
@@ -100,10 +113,13 @@ architecture rtl of mips_core is
     signal id_valid: std_ulogic;
     signal id_pc: word_t;
     signal id_instruction: word_t;
+    signal id_in_delay_slot: std_ulogic;
 
     alias id_rs is id_instruction(25 downto 21);
     alias id_rt is id_instruction(20 downto 16);
     alias id_shift_amount is id_instruction(10 downto 6);
+    alias id_cop0_register is id_instruction(15 downto 11);
+    alias id_coprocessor_number is id_instruction(27 downto 26);
 
     signal id_alu_control: alu_op_t;
     signal id_operand_b_is_immediate: std_ulogic;
@@ -118,6 +134,10 @@ architecture rtl of mips_core is
     signal id_jump_kind: jump_kind_t;
     signal id_muldiv_operation: muldiv_operation_t;
     signal id_uses_hi_lo: boolean;
+    signal id_trap_on_overflow: std_ulogic;
+    signal id_exception_kind: exception_kind_t;
+    signal id_cop0_operation: cop0_operation_t;
+    signal id_is_control_transfer: std_ulogic;
 
     signal regfile_rs_value: word_t;
     signal regfile_rt_value: word_t;
@@ -143,6 +163,24 @@ architecture rtl of mips_core is
     signal lo: word_t;
     signal ex_byte_enable: std_ulogic_vector(3 downto 0);
     signal ex_address_error: std_ulogic;
+    signal ex_alu_overflow: std_ulogic;
+    signal ex_fetch_address_error: boolean;
+    signal ex_data_address_error: boolean;
+    signal ex_exception: boolean;
+    signal ex_exception_code: exception_code_t;
+    signal ex_exception_coprocessor: std_ulogic_vector(1 downto 0);
+    signal ex_bad_virtual_address_valid: std_ulogic;
+    signal ex_bad_virtual_address: word_t;
+    signal ex_exception_program_counter: word_t;
+    signal ex_commits: std_ulogic;
+    signal ex_exception_taken: std_ulogic;
+    signal exception_vector: word_t;
+
+    signal cop0_read_data: word_t;
+    signal interrupt_requested: std_ulogic;
+    signal kernel_mode: std_ulogic;
+    signal cop0_usable: std_ulogic;
+    signal boot_exception_vectors: std_ulogic;
 
     signal mem: memory_stage_t;
     signal mem_load_result: word_t;
@@ -172,6 +210,7 @@ begin
     instruction_address <= pc_next;
 
     pc_next <= RESET_VECTOR when reset = '1' else
+               exception_vector when ex_exception else
                pc when id_stall else
                id_target when id_redirect else
                std_ulogic_vector(unsigned(pc) + 4);
@@ -180,12 +219,14 @@ begin
     begin
         if rising_edge(clk) then
             pc <= pc_next;
-            if reset = '1' then
+            if reset = '1' or ex_exception then
                 id_valid <= '0';
+                id_in_delay_slot <= '0';
                 id_pc <= (others => '0');
                 id_instruction <= (others => '0');
             elsif not id_stall then
                 id_valid <= '1';
+                id_in_delay_slot <= id_valid and id_is_control_transfer;
                 id_pc <= pc;
                 id_instruction <= instruction_data;
             end if;
@@ -207,9 +248,9 @@ begin
             branch_condition => id_branch_condition,
             jump_kind => id_jump_kind,
             muldiv_operation => id_muldiv_operation,
-            trap_on_overflow => open,
-            exception_kind => open,
-            cop0_operation => open
+            trap_on_overflow => id_trap_on_overflow,
+            exception_kind => id_exception_kind,
+            cop0_operation => id_cop0_operation
         );
 
     u_regfile: entity work.mips_regfile
@@ -227,6 +268,7 @@ begin
     id_rs_value <= forward(id_rs, regfile_rs_value, mem.write_register, mem_result);
     id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem_result);
 
+    id_is_control_transfer <= '1' when id_branch_condition /= BRANCH_NONE or id_jump_kind /= JUMP_NONE else '0';
     id_needs_operands_now <= id_branch_condition /= BRANCH_NONE or id_jump_kind = JUMP_REGISTER;
     id_uses_hi_lo <= id_muldiv_operation /= MULDIV_NONE
                      or id_result_source = RESULT_HI or id_result_source = RESULT_LO;
@@ -259,7 +301,7 @@ begin
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or id_valid = '0' or id_stall then
+            if reset = '1' or id_valid = '0' or id_stall or ex_exception then
                 ex <= EXECUTE_BUBBLE;
             else
                 ex <= (
@@ -277,7 +319,13 @@ begin
                     shift_amount_from_rs => id_shift_amount_from_rs,
                     result_source => id_result_source,
                     memory_operation => id_memory_operation,
-                    muldiv_operation => id_muldiv_operation
+                    muldiv_operation => id_muldiv_operation,
+                    in_delay_slot => id_in_delay_slot,
+                    trap_on_overflow => id_trap_on_overflow,
+                    exception_kind => id_exception_kind,
+                    cop0_operation => id_cop0_operation,
+                    cop0_register => id_cop0_register,
+                    coprocessor_number => id_coprocessor_number
                 );
             end if;
         end if;
@@ -296,7 +344,7 @@ begin
             operand_b => ex_operand_b,
             result => ex_alu_result,
             zero => open,
-            overflow => open
+            overflow => ex_alu_overflow
         );
 
     u_store: entity work.mips_load_store
@@ -325,21 +373,92 @@ begin
             lo => lo
         );
 
-    ex_starts_muldiv <= '1' when ex.valid = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
+    ex_fetch_address_error <= ex.pc(1 downto 0) /= "00" or (kernel_mode = '0' and ex.pc(31) = '1');
+    ex_data_address_error <= ex.memory_operation /= MEMORY_NONE
+                             and (ex_address_error = '1' or (kernel_mode = '0' and ex_alu_result(31) = '1'));
+
+    process(all)
+    begin
+        ex_exception <= ex.valid = '1';
+        ex_exception_coprocessor <= "00";
+        ex_bad_virtual_address_valid <= '0';
+        ex_bad_virtual_address <= ex_alu_result;
+        if interrupt_requested = '1' then
+            ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
+        elsif ex_fetch_address_error then
+            ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
+            ex_bad_virtual_address_valid <= '1';
+            ex_bad_virtual_address <= ex.pc;
+        elsif ex.exception_kind = EXCEPTION_SYSCALL then
+            ex_exception_code <= EXCEPTION_CODE_SYSCALL;
+        elsif ex.exception_kind = EXCEPTION_BREAK then
+            ex_exception_code <= EXCEPTION_CODE_BREAKPOINT;
+        elsif ex.exception_kind = EXCEPTION_RESERVED_INSTRUCTION then
+            ex_exception_code <= EXCEPTION_CODE_RESERVED_INSTRUCTION;
+        elsif ex.exception_kind = EXCEPTION_COPROCESSOR_UNUSABLE then
+            ex_exception_code <= EXCEPTION_CODE_COPROCESSOR_UNUSABLE;
+            ex_exception_coprocessor <= ex.coprocessor_number;
+        elsif ex.cop0_operation /= COP0_NONE and cop0_usable = '0' then
+            ex_exception_code <= EXCEPTION_CODE_COPROCESSOR_UNUSABLE;
+        elsif ex.trap_on_overflow = '1' and ex_alu_overflow = '1' then
+            ex_exception_code <= EXCEPTION_CODE_OVERFLOW;
+        elsif ex_data_address_error then
+            if is_load(ex.memory_operation) then
+                ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
+            else
+                ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_STORE;
+            end if;
+            ex_bad_virtual_address_valid <= '1';
+        else
+            ex_exception <= false;
+            ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
+        end if;
+    end process;
+
+    ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';
+    ex_exception_taken <= '1' when ex_exception else '0';
+    ex_exception_program_counter <= std_ulogic_vector(unsigned(ex.pc) - 4) when ex.in_delay_slot = '1' else ex.pc;
+    exception_vector <= BOOT_EXCEPTION_VECTOR when boot_exception_vectors = '1' else GENERAL_EXCEPTION_VECTOR;
+
+    u_cop0: entity work.mips_cop0
+        port map(
+            clk => clk,
+            reset => reset,
+            cop0_operation => ex.cop0_operation,
+            operation_enable => ex_commits,
+            register_address => ex.cop0_register,
+            write_data => ex_rt_value,
+            read_data => cop0_read_data,
+            exception_taken => ex_exception_taken,
+            exception_code => ex_exception_code,
+            exception_in_delay_slot => ex.in_delay_slot,
+            exception_coprocessor => ex_exception_coprocessor,
+            exception_program_counter => ex_exception_program_counter,
+            bad_virtual_address_valid => ex_bad_virtual_address_valid,
+            bad_virtual_address => ex_bad_virtual_address,
+            hardware_interrupts => hardware_interrupts,
+            interrupt_requested => interrupt_requested,
+            kernel_mode => kernel_mode,
+            cop0_usable => cop0_usable,
+            boot_exception_vectors => boot_exception_vectors
+        );
+
+    ex_starts_muldiv <= '1' when ex_commits = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
 
     with ex.result_source select ex_execute_result <=
         hi when RESULT_HI,
         lo when RESULT_LO,
+        cop0_read_data when RESULT_COP0,
         ex_alu_result when others;
 
     data_address <= ex_alu_result;
-    data_read_enable <= '1' when ex.valid = '1' and is_load(ex.memory_operation) else '0';
-    data_byte_enable <= ex_byte_enable when ex.valid = '1' and ex_address_error = '0' else "0000";
+    data_read_enable <= '1' when ex_commits = '1' and is_load(ex.memory_operation) else '0';
+    data_byte_enable <= ex_byte_enable when ex_commits = '1' else "0000";
 
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or ex.valid = '0' then
+            if reset = '1' or ex_commits = '0' then
                 mem <= MEMORY_BUBBLE;
             else
                 mem <= (

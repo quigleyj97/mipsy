@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import random
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import cocotb
@@ -18,15 +19,61 @@ else:
 
 BIG_ENDIAN = os.environ["MIPSY_BIG_ENDIAN"] == "1"
 RESET_VECTOR = 0xBFC0_0000
+KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
+EXCEPTION_LOG = 0x5000
 DUMP_BASE = 0x7000
+COP0_DUMP = 0x7080
 HALT_ADDRESS = 0x7FFC
 MAX_CYCLES = 20_000
 
+EXCEPTION_HANDLER = f"""
+    lw $k0, {EXCEPTION_LOG}($0)
+    addiu $k0, $k0, 16
+    sw $k0, {EXCEPTION_LOG}($0)
+    mfc0 $k1, $13
+    sw $k1, {EXCEPTION_LOG - 12}($k0)
+    mfc0 $k1, $14
+    sw $k1, {EXCEPTION_LOG - 8}($k0)
+    mfc0 $k1, $8
+    sw $k1, {EXCEPTION_LOG - 4}($k0)
+    mfc0 $k1, $12
+    sw $k1, {EXCEPTION_LOG}($k0)
+    mfc0 $k1, $13
+    andi $k0, $k1, 0x7c
+    beq $k0, $0, resume_interrupted
+    addiu $k0, $k0, -16
+    bne $k0, $0, not_fetch_error
+    mfc0 $k0, $14
+    mfc0 $k1, $8
+    bne $k0, $k1, not_fetch_error
+    mfc0 $k1, $13
+    jr $ra
+    rfe
+not_fetch_error:
+    bltz $k1, skip_branch
+    nop
+    addiu $k0, $k0, 4
+    jr $k0
+    rfe
+skip_branch:
+    addiu $k0, $k0, 8
+    jr $k0
+    rfe
+resume_interrupted:
+    mtc0 $0, $13
+    mfc0 $k0, $14
+    jr $k0
+    rfe
+"""
+
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
-EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + f"""
+EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
+    f"mfc0 $t0, ${cop0_register}\nsw $t0, {COP0_DUMP + 4 * index}($0)"
+    for index, cop0_register in enumerate((8, 12, 13, 14, 15))
+) + f"""
 sw $0, {HALT_ADDRESS}($0)
-halt: j halt
+halt: b halt
 nop
 """
 
@@ -36,28 +83,48 @@ def read_or_zero(signal: LogicArrayObject) -> int:
     return value.to_unsigned() if value.is_resolvable else 0
 
 
-def build_memory(program: str, data: dict[int, int]) -> Memory:
+def boot_source(code_base: int) -> str:
+    return f"""
+    lui $k0, {code_base >> 16}
+    ori $k0, $k0, {code_base & 0xFFFF}
+    jr $k0
+    nop
+    .org {RESET_VECTOR + 0x180}
+    {EXCEPTION_HANDLER}
+    """
+
+
+def build_memory(program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE) -> Memory:
     memory = Memory(BIG_ENDIAN)
-    memory.load_words(RESET_VECTOR, assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", RESET_VECTOR))
+    memory.load_words(RESET_VECTOR, assemble(boot_source(code_base), RESET_VECTOR))
+    memory.load_words(code_base, assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base))
     for address, word in data.items():
         memory.write(address, 4, word)
     return memory
 
 
-async def run_dut(dut: DUT, memory: Memory) -> int:
+InterruptSchedule = Callable[[int, Memory], int]
+
+
+def no_interrupts(cycle: int, memory: Memory) -> int:
+    return 0
+
+
+async def run_dut(dut: DUT, memory: Memory, interrupts: InterruptSchedule = no_interrupts) -> int:
     clock = Clock(dut.clk, 10, unit="ns")
     clock.start(start_high=False)
     try:
-        return await clocked_run(dut, memory)
+        return await clocked_run(dut, memory, interrupts)
     finally:
         clock.stop()
 
 
-async def clocked_run(dut: DUT, memory: Memory) -> int:
+async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -> int:
     reset_cycles = 3
     dut.reset.value = 1
     dut.instruction_data.value = 0
     dut.data_read_data.value = 0
+    dut.hardware_interrupts.value = 0
 
     for cycle in range(MAX_CYCLES):
         await FallingEdge(dut.clk)
@@ -74,24 +141,41 @@ async def clocked_run(dut: DUT, memory: Memory) -> int:
         dut.instruction_data.value = memory.bus_read(instruction_address)
         dut.data_read_data.value = memory.bus_read(data_address)
         dut.reset.value = int(cycle + 1 < reset_cycles)
+        dut.hardware_interrupts.value = interrupts(cycle - reset_cycles, memory)
     raise AssertionError(f"no halt after {MAX_CYCLES} cycles")
 
 
-async def check_program(dut: DUT, program: str, data: dict[int, int] | None = None) -> Memory:
+async def check_program(
+    dut: DUT, program: str, data: dict[int, int] | None = None, code_base: int = KERNEL_CODE_BASE
+) -> Memory:
     data = data or {}
-    reference = build_memory(program, data)
+    reference = build_memory(program, data, code_base)
     machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS)
     machine.run(MAX_CYCLES)
 
-    hardware = build_memory(program, data)
+    hardware = build_memory(program, data, code_base)
     cycles = await run_dut(dut, hardware)
-    dut._log.info(f"{machine.retired} instructions in {cycles} cycles")
+    dut._log.info(f"{machine.retired} instructions, {machine.exceptions_taken} exceptions, {cycles} cycles")
 
     expected, got = reference.nonzero(), hardware.nonzero()
-    differences = sorted(set(expected) ^ set(got) | {a for a in expected if got.get(a) != expected[a]})
-    report = [f"{a:#010x}: got {got.get(a, 0):#04x}, expected {expected.get(a, 0):#04x}" for a in differences]
+    differences = sorted(
+        set(expected) ^ set(got) | {address for address in expected if got.get(address) != expected[address]}
+    )
+    report = [
+        f"{address:#010x}: got {got.get(address, 0):#04x}, expected {expected.get(address, 0):#04x}"
+        for address in differences
+    ]
     assert not differences, "memory differs from the reference model:\n" + "\n".join(report[:40])
     return reference
+
+
+def exception_log(memory: Memory) -> list[dict[str, int]]:
+    count = memory.read(EXCEPTION_LOG, 4) // 16
+    fields = ("cause", "exception_program_counter", "bad_virtual_address", "status")
+    return [
+        {name: memory.read(EXCEPTION_LOG + 16 * entry + 4 * (offset + 1), 4) for offset, name in enumerate(fields)}
+        for entry in range(count)
+    ]
 
 
 def dumped_register(memory: Memory, register: int) -> int:
@@ -269,12 +353,163 @@ async def multiply_and_divide(dut: DUT) -> None:
     assert dumped_register(memory, 7) == 1
 
 
+@cocotb.test()
+async def synchronous_exceptions(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, 0x7fffffff
+        addiu $s1, $s0, 1
+        add $t0, $s0, $s0
+        addi $t1, $s0, 1
+        sub $t2, $s1, $s0
+        addu $t3, $s0, $s0
+        syscall
+        break 7
+        .word 0xfc000000
+        .word 0x46000000
+        .word 0x4c000000
+        .word 0x42000001
+        li $s2, 0x4001
+        lw $t4, 0($s2)
+        lh $t5, 0($s2)
+        lbu $t6, 0($s2)
+        sw $s0, 0($s2)
+        sh $s0, 2($s2)
+        sb $s0, 0($s2)
+        mfc0 $s3, $15
+    """)
+    log = exception_log(memory)
+    codes = [entry["cause"] >> 2 & 31 for entry in log]
+    assert codes == [12, 12, 12, 8, 9, 10, 11, 11, 10, 4, 4, 5, 5], codes
+    assert [entry["cause"] >> 28 & 3 for entry in log][6:8] == [1, 3]
+    assert log[9]["bad_virtual_address"] == 0x4001
+    assert dumped_register(memory, 8) == 0
+
+
+@cocotb.test()
+async def exceptions_in_delay_slots(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, 0x7fffffff
+        bne $0, $0, skip_one
+        syscall
+        addiu $t0, $0, 1
+    skip_one:
+        beq $0, $0, skip_two
+        add $t1, $s0, $s0
+        addiu $t2, $0, 2
+    skip_two:
+        addiu $t3, $0, 3
+        jal leaf
+        lw $t4, 1($0)
+        addiu $t5, $0, 5
+        b done
+        nop
+    leaf:
+        jr $ra
+        nop
+    done:
+        addiu $t6, $0, 6
+    """)
+    log = exception_log(memory)
+    assert [entry["cause"] >> 31 for entry in log] == [1, 1, 1], log
+
+
+@cocotb.test()
+async def fetch_address_error_returns_to_caller(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        la $t9, target
+        addiu $t9, $t9, 2
+        jalr $t9
+        nop
+        addiu $s0, $0, 42
+        b done
+        nop
+    target:
+        addiu $s1, $0, 1
+    done:
+        nop
+    """)
+    log = exception_log(memory)
+    assert len(log) == 1 and log[0]["cause"] >> 2 & 31 == 4
+    assert log[0]["bad_virtual_address"] == log[0]["exception_program_counter"]
+    assert dumped_register(memory, 16) == 42
+
+
+@cocotb.test()
+async def user_mode_and_rfe(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 0x00400008
+        mtc0 $t0, $12
+        la $t1, user
+        jr $t1
+        rfe
+    user:
+        lui $t2, 0x8000
+        lw $t3, 4($t2)
+        sw $t0, 8($t2)
+        mfc0 $t4, $12
+        rfe
+        jalr $t2
+        nop
+        addiu $s0, $0, 7
+    """, code_base=0x6000)
+    log = exception_log(memory)
+    codes = [entry["cause"] >> 2 & 31 for entry in log]
+    assert codes[:5] == [4, 5, 11, 11, 4], codes
+    assert log[0]["status"] & 0x3F == 0b001000, hex(log[0]["status"])
+
+
+@cocotb.test()
+async def software_interrupt(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 0x00400101
+        mtc0 $t0, $12
+        addiu $s0, $0, 1
+        li $t1, 0x100
+        mtc0 $t1, $13
+        addiu $s1, $0, 2
+        addiu $s2, $0, 3
+    """)
+    log = exception_log(memory)
+    assert len(log) == 1 and log[0]["cause"] >> 2 & 31 == 0
+    assert dumped_register(memory, 17) == 2 and dumped_register(memory, 18) == 3
+
+
+@cocotb.test()
+async def hardware_interrupt(dut: DUT) -> None:
+    program = """
+        li $t0, 0x00400401
+        mtc0 $t0, $12
+    loop:
+        addiu $s0, $s0, 1
+        lw $t1, 0x5000($0)
+        beq $t1, $0, loop
+        nop
+    """
+    memory = build_memory(program, {})
+
+    def raise_line_until_handled(cycle: int, memory: Memory) -> int:
+        return int(cycle >= 120 and memory.read(EXCEPTION_LOG + 4, 4) == 0)
+
+    await run_dut(dut, memory, raise_line_until_handled)
+    log = exception_log(memory)
+    assert len(log) >= 1, "interrupt never taken"
+    assert log[0]["cause"] >> 2 & 31 == 0
+    assert log[0]["cause"] >> 10 & 1 == 1, hex(log[0]["cause"])
+    assert KERNEL_CODE_BASE <= log[0]["exception_program_counter"] < KERNEL_CODE_BASE + 0x400
+    assert dumped_register(memory, 16) > 5
+
+
+PROGRAM_REGISTERS = [register for register in range(1, 32) if register not in (26, 27)]
+
+
 def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[int, int]]:
     def random_register() -> str:
-        return f"${randomizer.randrange(1, 32)}"
+        return f"${randomizer.choice(PROGRAM_REGISTERS)}"
 
     def arith() -> str:
-        kind = randomizer.randrange(6)
+        kind = randomizer.randrange(7)
+        if kind == 6:
+            return exceptional()
         if kind == 5:
             mnemonic = randomizer.choice(["mult", "multu", "div", "divu", "mfhi", "mflo", "mthi", "mtlo"])
             if mnemonic in ("mfhi", "mflo", "mthi", "mtlo"):
@@ -294,14 +529,33 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
         size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
         return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(0, 0x400, size)}($0)"
 
-    lines = [f"li ${n}, {randomizer.getrandbits(32)}" for n in range(1, 32)]
+    def exceptional() -> str:
+        kind = randomizer.randrange(8)
+        if kind == 0:
+            return f"{randomizer.choice(['add', 'sub'])} {random_register()}, {random_register()}, {random_register()}"
+        if kind == 1:
+            return f"addi {random_register()}, {random_register()}, {randomizer.randrange(-0x8000, 0x8000)}"
+        if kind == 2:
+            return randomizer.choice(["syscall", "break"])
+        if kind == 3:
+            return f".word {randomizer.choice([0xFC000000, 0x4C000000, 0x46000000, 0x42000008])}"
+        if kind == 4:
+            mnemonic = randomizer.choice(["lw", "lh", "lhu", "sw", "sh"])
+            return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(1, 0x400, 2)}($0)"
+        if kind == 5:
+            return f"mfc0 {random_register()}, ${randomizer.choice([8, 12, 13, 14, 15])}"
+        if kind == 6:
+            return "rfe"
+        return f"add {random_register()}, $0, {random_register()}"
+
+    lines = [f"li ${register}, {randomizer.getrandbits(32)}" for register in PROGRAM_REGISTERS]
     label = 0
     while len(lines) < length:
         kind = randomizer.randrange(10)
         if kind < 6:
             lines.append(arith())
         elif kind < 8:
-            base = randomizer.randrange(1, 32)
+            base = randomizer.choice(PROGRAM_REGISTERS)
             mnemonic = randomizer.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
             size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
             mask = 0x3FF & ~(size - 1)

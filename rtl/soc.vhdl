@@ -66,7 +66,8 @@ begin
             data_read_enable => data_read_enable,
             data_byte_enable => data_byte_enable,
             data_write_data => data_write_data,
-            data_read_data => data_read_data
+            data_read_data => data_read_data,
+            hardware_interrupts => "000000"
         );
 
     instruction_index <= to_integer(unsigned(instruction_address(RAM_ADDRESS_BITS + 1 downto 2)));

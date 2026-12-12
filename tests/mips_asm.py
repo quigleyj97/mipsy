@@ -164,11 +164,18 @@ def assemble(source: str, base: int) -> list[int]:
         if not line:
             continue
         mnemonic, _, rest = line.partition(" ")
-        operands = [opcode.strip() for opcode in rest.split(",")] if rest.strip() else []
+        operands = [operand.strip() for operand in rest.split(",")] if rest.strip() else []
+        if mnemonic.lower() == ".org":
+            pc = number(operands[0])
+            if pc < base or any(pc <= address for address, _, _ in instructions):
+                raise ValueError(f".org {pc:#x} moves backwards")
+            continue
         for expanded in expand(mnemonic.lower(), operands):
             instructions.append((pc, *expanded))
             pc += 4
-    return [encode(m, operands, at, labels) for at, m, operands in instructions]
+    words = {address: encode(mnemonic, operands, address, labels) for address, mnemonic, operands in instructions}
+    end = max(words, default=base - 4) + 4
+    return [words.get(address, 0) for address in range(base, end, 4)]
 
 
 def firmware_package(words: list[int]) -> str:

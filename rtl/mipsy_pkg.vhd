@@ -83,4 +83,25 @@ package mipsy_pkg is
   constant COP0_MTC0 : cop0_operation_t := "10";
   constant COP0_RFE  : cop0_operation_t := "11";
 
+  subtype exception_code_t is std_ulogic_vector(4 downto 0);
+  constant EXCEPTION_CODE_INTERRUPT            : exception_code_t := "00000";
+  constant EXCEPTION_CODE_ADDRESS_ERROR_LOAD   : exception_code_t := "00100";
+  constant EXCEPTION_CODE_ADDRESS_ERROR_STORE  : exception_code_t := "00101";
+  constant EXCEPTION_CODE_SYSCALL              : exception_code_t := "01000";
+  constant EXCEPTION_CODE_BREAKPOINT           : exception_code_t := "01001";
+  constant EXCEPTION_CODE_RESERVED_INSTRUCTION : exception_code_t := "01010";
+  constant EXCEPTION_CODE_COPROCESSOR_UNUSABLE : exception_code_t := "01011";
+  constant EXCEPTION_CODE_OVERFLOW             : exception_code_t := "01100";
+
+  subtype cop0_register_t is std_ulogic_vector(4 downto 0);
+  constant COP0_REGISTER_BAD_VIRTUAL_ADDRESS       : cop0_register_t := "01000";
+  constant COP0_REGISTER_STATUS                    : cop0_register_t := "01100";
+  constant COP0_REGISTER_CAUSE                     : cop0_register_t := "01101";
+  constant COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER : cop0_register_t := "01110";
+  constant COP0_REGISTER_PROCESSOR_ID              : cop0_register_t := "01111";
+
+  constant GENERAL_EXCEPTION_VECTOR : std_ulogic_vector(31 downto 0) := x"80000080";
+  constant BOOT_EXCEPTION_VECTOR    : std_ulogic_vector(31 downto 0) := x"BFC00180";
+  constant PROCESSOR_ID             : std_ulogic_vector(31 downto 0) := x"00000100";
+
 end package mipsy_pkg;

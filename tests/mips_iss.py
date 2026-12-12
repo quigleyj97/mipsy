@@ -5,8 +5,35 @@ from dataclasses import dataclass, field
 MASK = 0xFFFF_FFFF
 
 
-class Unmodelled(Exception):
-    pass
+EXCEPTION_CODE_INTERRUPT = 0
+EXCEPTION_CODE_ADDRESS_ERROR_LOAD = 4
+EXCEPTION_CODE_ADDRESS_ERROR_STORE = 5
+EXCEPTION_CODE_SYSCALL = 8
+EXCEPTION_CODE_BREAKPOINT = 9
+EXCEPTION_CODE_RESERVED_INSTRUCTION = 10
+EXCEPTION_CODE_COPROCESSOR_UNUSABLE = 11
+EXCEPTION_CODE_OVERFLOW = 12
+
+COP0_BAD_VIRTUAL_ADDRESS = 8
+COP0_STATUS = 12
+COP0_CAUSE = 13
+COP0_EXCEPTION_PROGRAM_COUNTER = 14
+COP0_PROCESSOR_ID = 15
+
+STATUS_WRITABLE_BITS = 0xF040_FF3F
+STATUS_AT_RESET = 0x0040_0000
+GENERAL_EXCEPTION_VECTOR = 0x8000_0080
+BOOT_EXCEPTION_VECTOR = 0xBFC0_0180
+PROCESSOR_ID = 0x0000_0100
+COPROCESSOR_OPCODES = {0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B}
+
+
+class Trap(Exception):
+    def __init__(self, code: int, bad_address: int | None = None, coprocessor: int = 0) -> None:
+        super().__init__(code)
+        self.code = code
+        self.bad_address = bad_address
+        self.coprocessor = coprocessor
 
 
 def signed32(value: int) -> int:
@@ -77,7 +104,7 @@ class Memory:
                 self.bytes_[(base + offset) & MASK] = data >> 8 * lane & 0xFF
 
     def nonzero(self) -> dict[int, int]:
-        return {rs_value: rt_value for rs_value, rt_value in self.bytes_.items() if rt_value}
+        return {address: byte for address, byte in self.bytes_.items() if byte}
 
 
 @dataclass
@@ -91,6 +118,15 @@ class Machine:
     next_pc: int = 0
     halted: bool = False
     retired: int = 0
+    status: int = STATUS_AT_RESET
+    software_interrupts: int = 0
+    exception_code: int = 0
+    branch_delay: bool = False
+    exception_coprocessor: int = 0
+    exception_program_counter: int = 0
+    bad_virtual_address: int = 0
+    previous_was_control_transfer: bool = False
+    exceptions_taken: int = 0
 
     def __post_init__(self) -> None:
         self.next_pc = self.pc + 4
@@ -105,36 +141,119 @@ class Machine:
                 raise RuntimeError(f"no halt after {limit} instructions")
             self.step()
 
+    @property
+    def user_mode(self) -> bool:
+        return bool(self.status & 0b10)
+
+    @property
+    def cop0_usable(self) -> bool:
+        return not self.user_mode or bool(self.status >> 28 & 1)
+
+    @property
+    def cause(self) -> int:
+        return (
+            int(self.branch_delay) << 31
+            | self.exception_coprocessor << 28
+            | self.software_interrupts << 8
+            | self.exception_code << 2
+        )
+
+    def interrupt_requested(self) -> bool:
+        return bool(self.status & 1) and bool(self.software_interrupts << 8 & self.status & 0xFF00)
+
     def step(self) -> None:
-        word = self.memory.read(self.pc, 4)
-        target = self.next_pc + 4
-        jump = self.execute(word)
+        in_delay_slot = self.previous_was_control_transfer
+        self.previous_was_control_transfer = False
+        self.retired += 1
+        try:
+            if self.interrupt_requested():
+                raise Trap(EXCEPTION_CODE_INTERRUPT)
+            if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
+                raise Trap(EXCEPTION_CODE_ADDRESS_ERROR_LOAD, bad_address=self.pc)
+            word = self.memory.read(self.pc, 4)
+            target = self.next_pc + 4
+            jump = self.execute(word)
+        except Trap as trap:
+            self.take_exception(trap, in_delay_slot)
+            return
         if jump is not None:
             target = jump
         self.pc, self.next_pc = self.next_pc, target
-        self.retired += 1
+
+    def take_exception(self, trap: Trap, in_delay_slot: bool) -> None:
+        self.exceptions_taken += 1
+        self.exception_program_counter = (self.pc - 4) & MASK if in_delay_slot else self.pc
+        self.exception_code = trap.code
+        self.branch_delay = in_delay_slot
+        self.exception_coprocessor = trap.coprocessor
+        if trap.bad_address is not None:
+            self.bad_virtual_address = trap.bad_address
+        self.status = self.status & ~0x3F | (self.status << 2) & 0x3C
+        vector = BOOT_EXCEPTION_VECTOR if self.status >> 22 & 1 else GENERAL_EXCEPTION_VECTOR
+        self.pc, self.next_pc = vector, vector + 4
+        self.previous_was_control_transfer = False
+
+    def read_cop0(self, register: int) -> int:
+        return {
+            COP0_BAD_VIRTUAL_ADDRESS: self.bad_virtual_address,
+            COP0_STATUS: self.status,
+            COP0_CAUSE: self.cause,
+            COP0_EXCEPTION_PROGRAM_COUNTER: self.exception_program_counter,
+            COP0_PROCESSOR_ID: PROCESSOR_ID,
+        }.get(register, 0)
+
+    def write_cop0(self, register: int, value: int) -> None:
+        if register == COP0_STATUS:
+            self.status = value & STATUS_WRITABLE_BITS
+        elif register == COP0_CAUSE:
+            self.software_interrupts = value >> 8 & 3
+        elif register == COP0_EXCEPTION_PROGRAM_COUNTER:
+            self.exception_program_counter = value
+
+    def check_data_address(self, address: int, size: int, store: bool) -> None:
+        if address % size or (self.user_mode and address & 0x8000_0000):
+            code = EXCEPTION_CODE_ADDRESS_ERROR_STORE if store else EXCEPTION_CODE_ADDRESS_ERROR_LOAD
+            raise Trap(code, bad_address=address)
+
+    def cop0_instruction(self, word: int) -> None:
+        rs = (word >> 21) & 31
+        rt = (word >> 16) & 31
+        rd = (word >> 11) & 31
+        if word >> 25 & 1:
+            if word & 63 != 0x10:
+                raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
+        elif rs not in (0, 4):
+            raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
+        if not self.cop0_usable:
+            raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE)
+        if word >> 25 & 1:
+            self.status = self.status & ~0xF | self.status >> 2 & 0xF
+        elif rs == 0:
+            self.set(rt, self.read_cop0(rd))
+        else:
+            self.write_cop0(rd, self.registers[rt])
 
     def unaligned(self, opcode: int, address: int, rt_value: int) -> int:
         offset = address & 3
         base = address & ~3
         word = self.memory.read(base, 4)
-        from_msb = offset if self.memory.big_endian else 3 - offset
+        bytes_from_most_significant = offset if self.memory.big_endian else 3 - offset
         if opcode == 0x22:
-            keep = (1 << 8 * from_msb) - 1
-            return (word << 8 * from_msb) & MASK | rt_value & keep
-        keep = MASK ^ ((1 << 8 * (from_msb + 1)) - 1)
-        return word >> 8 * (3 - from_msb) | rt_value & keep
+            keep = (1 << 8 * bytes_from_most_significant) - 1
+            return (word << 8 * bytes_from_most_significant) & MASK | rt_value & keep
+        keep = MASK ^ ((1 << 8 * (bytes_from_most_significant + 1)) - 1)
+        return word >> 8 * (3 - bytes_from_most_significant) | rt_value & keep
 
     def store_unaligned(self, opcode: int, address: int, rt_value: int) -> None:
         offset = address & 3
         base = address & ~3
-        from_msb = offset if self.memory.big_endian else 3 - offset
+        bytes_from_most_significant = offset if self.memory.big_endian else 3 - offset
         if opcode == 0x2A:
-            lanes = 0xF >> from_msb
-            data = rt_value >> 8 * from_msb
+            lanes = 0xF >> bytes_from_most_significant
+            data = rt_value >> 8 * bytes_from_most_significant
         else:
-            lanes = (0xF << (3 - from_msb)) & 0xF
-            data = (rt_value << 8 * (3 - from_msb)) & MASK
+            lanes = (0xF << (3 - bytes_from_most_significant)) & 0xF
+            data = (rt_value << 8 * (3 - bytes_from_most_significant)) & MASK
         self.memory.bus_write(base, lanes, data)
 
     def execute(self, word: int) -> int | None:
@@ -163,10 +282,16 @@ class Machine:
             elif function_code == 0x07:
                 self.set(rd, signed32(rt_value) >> (rs_value & 31))
             elif function_code == 0x08:
+                self.previous_was_control_transfer = True
                 return rs_value
             elif function_code == 0x09:
                 self.set(rd, self.pc + 8)
+                self.previous_was_control_transfer = True
                 return rs_value
+            elif function_code == 0x0C:
+                raise Trap(EXCEPTION_CODE_SYSCALL)
+            elif function_code == 0x0D:
+                raise Trap(EXCEPTION_CODE_BREAKPOINT)
             elif function_code == 0x10:
                 self.set(rd, self.hi)
             elif function_code == 0x11:
@@ -181,7 +306,7 @@ class Machine:
             elif function_code in (0x20, 0x22):
                 exact = signed32(rs_value) + signed32(rt_value) if function_code == 0x20 else signed32(rs_value) - signed32(rt_value)
                 if not -(2**31) <= exact < 2**31:
-                    raise Unmodelled("overflow trap")
+                    raise Trap(EXCEPTION_CODE_OVERFLOW)
                 self.set(rd, exact)
             elif function_code == 0x21:
                 self.set(rd, rs_value + rt_value)
@@ -200,23 +325,26 @@ class Machine:
             elif function_code == 0x2B:
                 self.set(rd, int(rs_value < rt_value))
             else:
-                raise Unmodelled(f"special function_code {function_code:#x}")
+                raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
             return None
 
         if opcode == 1:
             if rt not in (0x00, 0x01, 0x10, 0x11):
-                raise Unmodelled(f"regimm rt {rt:#x}")
+                raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
+            self.previous_was_control_transfer = True
             if rt & 0x10:
                 self.set(31, self.pc + 8)
             taken = (rs_value >> 31 == 1) if rt & 1 == 0 else (rs_value >> 31 == 0)
             return branch_target if taken else None
 
         if opcode in (0x02, 0x03):
+            self.previous_was_control_transfer = True
             if opcode == 0x03:
                 self.set(31, self.pc + 8)
             return (self.next_pc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2
 
         if 0x04 <= opcode <= 0x07:
+            self.previous_was_control_transfer = True
             taken = {
                 0x04: rs_value == rt_value,
                 0x05: rs_value != rt_value,
@@ -228,7 +356,7 @@ class Machine:
         if opcode == 0x08:
             exact = signed32(rs_value) + signed32(signed_immediate)
             if not -(2**31) <= exact < 2**31:
-                raise Unmodelled("overflow trap")
+                raise Trap(EXCEPTION_CODE_OVERFLOW)
             self.set(rt, exact)
         elif opcode == 0x09:
             self.set(rt, rs_value + signed_immediate)
@@ -247,24 +375,26 @@ class Machine:
         elif opcode in (0x20, 0x21, 0x23, 0x24, 0x25, 0x22, 0x26):
             address = (rs_value + signed_immediate) & MASK
             size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(opcode, 4)
+            self.check_data_address(address, 1 if opcode in (0x22, 0x26) else size, store=False)
             if opcode in (0x22, 0x26):
                 self.set(rt, self.unaligned(opcode, address, rt_value))
-            elif address % size:
-                raise Unmodelled("address error")
             else:
                 value = self.memory.read(address, size)
                 self.set(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
         elif opcode in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
             address = (rs_value + signed_immediate) & MASK
+            size = {0x28: 1, 0x29: 2, 0x2B: 4}.get(opcode, 1)
+            self.check_data_address(address, size, store=True)
             if address == self.halt_address:
                 self.halted = True
             if opcode in (0x2A, 0x2E):
                 self.store_unaligned(opcode, address, rt_value)
             else:
-                size = {0x28: 1, 0x29: 2, 0x2B: 4}[opcode]
-                if address % size:
-                    raise Unmodelled("address error")
                 self.memory.write(address, size, rt_value)
+        elif opcode == 0x10:
+            self.cop0_instruction(word)
+        elif opcode in COPROCESSOR_OPCODES:
+            raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE, coprocessor=opcode & 3)
         else:
-            raise Unmodelled(f"opcode {opcode:#x}")
+            raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
         return None
