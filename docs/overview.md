@@ -165,3 +165,53 @@ is hosted on the same chip.
 #### Special instructions
 
 These are Register type instructions for syscalls and breakpoints.
+
+## Coprocessors
+
+The MIPS architecture supports coprocessors that share a bus with the main CPU,
+and can fill a variety of roles like floating point calculation or to support
+geometry transformations. The first one is the System Control Coprocessor, and
+is on the same die as the CPU.
+
+### COP0
+
+The system control processor is responsible for memory virtualization and
+exception handling, supported by a translation lookaside buffer and a set of
+control registers.
+
+#### Register file
+
+| Register Index   | Symbolic Name | Description                            |
+| --               | --            | --                                     |
+| `0`              | `EntryHi`     | TLB entry high                         |
+| `1`              | `EntryLo`     | TLB entry low                          |
+| `2`              | `Index`       | TLB index register                     |
+| `3`              | `Random`      | Pseudorandom TLB index                 |
+| `4`              | `Status`      | Mode, interrupts, and processor status |
+| `5`              | `Cause`       | Reason for the last exception          |
+| `6`              | `EPC`         | PC when the last execption occurred    |
+| `7`              | `Context`     | Pointer to kernel page table           |
+| `8`              | `BadVA`       | Most recent bad virtual address        |
+| `9`              | `PRId`        | Hardcoded processor info               |
+
+#### Virtual memory
+
+COP0 handles laying out the virtual memory space and mediating between it and
+physical address space. The MIPS R2000 supports 4gb of address space, and it is
+divided into 2gb chunks. One is reserved for the kernel, while the other is user
+space. A write-through TLB accelerates reads and writes into main memory for
+mapped addresses, intended for multitasking operating systems to allow each
+process fast access to it's physical memory space.
+
+| Address start | Address end   | Segment | Size  | Description                         |
+| `0x0000_0000` | `0x7fff_ffff` | `kuseg` | 2gb   | Userspace addresses                 |
+| `0x8000_0000` | `0x9fff_ffff` | `kseg0` | 0.5gb | Cacheable unmapped kernel space     |
+| `0xa000_0000` | `0xbfff_ffff` | `kseg1` | 0.5gb | Uncacheable unmapped kernel space   |
+| `0xc000_0000` | `0xffff_ffff` | `kseg2` | 1gb   | Cacheable mapped kernel space       |
+
+`kseg0` and `kseg1` virtual addresses always map to the same physical address
+range, in `0x0000_0000` to `0x1fff_ffff`, and do not map through the virtual
+memory TLB. The only difference between the two is whether they are eligible to
+be cached by data/instruction caches. `kseg2`, on the contrary, is mapped by the
+virtual memory TLB and can point to anywhere in physical memory.
+
