@@ -11,6 +11,7 @@ filesets:
       - rtl/mipsy_pkg.vhd
       - rtl/alu.vhdl
       - rtl/regfile.vhdl
+      - rtl/decoder.vhdl
     file_type: vhdlSource-2008
 
   ulx3s_rtl:
