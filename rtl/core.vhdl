@@ -24,23 +24,23 @@ end entity;
 
 architecture rtl of mips_core is
     subtype word_t is std_ulogic_vector(31 downto 0);
-    subtype reg_addr_t is std_ulogic_vector(4 downto 0);
+    subtype register_address_t is std_ulogic_vector(4 downto 0);
 
     type execute_stage_t is record
         valid: std_ulogic;
         pc: word_t;
-        rs: reg_addr_t;
-        rt: reg_addr_t;
-        write_register: reg_addr_t;
+        rs: register_address_t;
+        rt: register_address_t;
+        write_register: register_address_t;
         rs_value: word_t;
         rt_value: word_t;
         immediate: word_t;
-        shift_amount: reg_addr_t;
+        shift_amount: register_address_t;
         alu_control: alu_op_t;
         operand_b_is_immediate: std_ulogic;
         shift_amount_from_rs: std_ulogic;
-        result_source: result_src_t;
-        memory_operation: mem_op_t;
+        result_source: result_source_t;
+        memory_operation: memory_operation_t;
     end record;
 
     constant EXECUTE_BUBBLE: execute_stage_t := (
@@ -56,18 +56,18 @@ architecture rtl of mips_core is
         alu_control => ALU_ADD,
         operand_b_is_immediate => '0',
         shift_amount_from_rs => '0',
-        result_source => RES_ALU,
-        memory_operation => MEM_NONE
+        result_source => RESULT_ALU,
+        memory_operation => MEMORY_NONE
     );
 
     type memory_stage_t is record
         valid: std_ulogic;
         pc: word_t;
-        write_register: reg_addr_t;
+        write_register: register_address_t;
         alu_result: word_t;
         rt_value: word_t;
-        result_source: result_src_t;
-        memory_operation: mem_op_t;
+        result_source: result_source_t;
+        memory_operation: memory_operation_t;
     end record;
 
     constant MEMORY_BUBBLE: memory_stage_t := (
@@ -76,13 +76,13 @@ architecture rtl of mips_core is
         write_register => (others => '0'),
         alu_result => (others => '0'),
         rt_value => (others => '0'),
-        result_source => RES_ALU,
-        memory_operation => MEM_NONE
+        result_source => RESULT_ALU,
+        memory_operation => MEMORY_NONE
     );
 
     type writeback_stage_t is record
         valid: std_ulogic;
-        write_register: reg_addr_t;
+        write_register: register_address_t;
         write_data: word_t;
     end record;
 
@@ -107,13 +107,13 @@ architecture rtl of mips_core is
     signal id_operand_b_is_immediate: std_ulogic;
     signal id_shift_amount_from_rs: std_ulogic;
     signal id_immediate: word_t;
-    signal id_write_register: reg_addr_t;
+    signal id_write_register: register_address_t;
     signal id_reads_rs: std_ulogic;
     signal id_reads_rt: std_ulogic;
-    signal id_result_source: result_src_t;
-    signal id_memory_operation: mem_op_t;
-    signal id_branch_condition: branch_op_t;
-    signal id_jump_kind: jump_op_t;
+    signal id_result_source: result_source_t;
+    signal id_memory_operation: memory_operation_t;
+    signal id_branch_condition: branch_condition_t;
+    signal id_jump_kind: jump_kind_t;
 
     signal regfile_rs_value: word_t;
     signal regfile_rt_value: word_t;
@@ -130,7 +130,7 @@ architecture rtl of mips_core is
     signal ex_rs_value: word_t;
     signal ex_rt_value: word_t;
     signal ex_operand_b: word_t;
-    signal ex_shift_control: reg_addr_t;
+    signal ex_shift_control: register_address_t;
     signal ex_alu_result: word_t;
     signal ex_byte_enable: std_ulogic_vector(3 downto 0);
     signal ex_address_error: std_ulogic;
@@ -141,19 +141,22 @@ architecture rtl of mips_core is
 
     signal wb: writeback_stage_t;
 
-    function is_load(op: mem_op_t) return boolean is
+    function is_load(operation: memory_operation_t) return boolean is
     begin
-        return op /= MEM_NONE and op(3) = '0';
+        return operation /= MEMORY_NONE and operation(3) = '0';
     end function;
 
     function forward(
-        reg: reg_addr_t; value: word_t; stage_write_register: reg_addr_t; stage_value: word_t
+        register_address: register_address_t;
+        register_value: word_t;
+        stage_write_register: register_address_t;
+        stage_write_data: word_t
     ) return word_t is
     begin
-        if stage_write_register /= "00000" and stage_write_register = reg then
-            return stage_value;
+        if stage_write_register /= "00000" and stage_write_register = register_address then
+            return stage_write_data;
         end if;
-        return value;
+        return register_value;
     end function;
 begin
 
@@ -215,29 +218,29 @@ begin
     id_rs_value <= forward(id_rs, regfile_rs_value, mem.write_register, mem_result);
     id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem_result);
 
-    id_needs_operands_now <= id_branch_condition /= BR_NONE or id_jump_kind = JMP_REG;
+    id_needs_operands_now <= id_branch_condition /= BRANCH_NONE or id_jump_kind = JUMP_REGISTER;
     id_stall <= id_valid = '1' and id_needs_operands_now and ex.write_register /= "00000"
                 and ((id_reads_rs = '1' and ex.write_register = id_rs) or (id_reads_rt = '1' and ex.write_register = id_rt));
 
     process(all)
     begin
         case id_branch_condition is
-            when BR_EQ => id_branch_taken <= id_rs_value = id_rt_value;
-            when BR_NE => id_branch_taken <= id_rs_value /= id_rt_value;
-            when BR_LEZ => id_branch_taken <= signed(id_rs_value) <= 0;
-            when BR_GTZ => id_branch_taken <= signed(id_rs_value) > 0;
-            when BR_LTZ => id_branch_taken <= id_rs_value(31) = '1';
-            when BR_GEZ => id_branch_taken <= id_rs_value(31) = '0';
+            when BRANCH_EQ => id_branch_taken <= id_rs_value = id_rt_value;
+            when BRANCH_NE => id_branch_taken <= id_rs_value /= id_rt_value;
+            when BRANCH_LEZ => id_branch_taken <= signed(id_rs_value) <= 0;
+            when BRANCH_GTZ => id_branch_taken <= signed(id_rs_value) > 0;
+            when BRANCH_LTZ => id_branch_taken <= id_rs_value(31) = '1';
+            when BRANCH_GEZ => id_branch_taken <= id_rs_value(31) = '0';
             when others => id_branch_taken <= false;
         end case;
     end process;
 
     id_pc_plus_4 <= std_ulogic_vector(unsigned(id_pc) + 4);
-    id_target <= id_rs_value when id_jump_kind = JMP_REG else
-                 id_pc_plus_4(31 downto 28) & id_instruction(25 downto 0) & "00" when id_jump_kind = JMP_IMM else
+    id_target <= id_rs_value when id_jump_kind = JUMP_REGISTER else
+                 id_pc_plus_4(31 downto 28) & id_instruction(25 downto 0) & "00" when id_jump_kind = JUMP_IMMEDIATE else
                  std_ulogic_vector(unsigned(id_pc_plus_4) + unsigned(id_immediate(29 downto 0) & "00"));
 
-    id_redirect <= id_valid = '1' and not id_stall and (id_jump_kind /= JMP_NONE or id_branch_taken);
+    id_redirect <= id_valid = '1' and not id_stall and (id_jump_kind /= JUMP_NONE or id_branch_taken);
 
     process(clk)
     begin
@@ -331,8 +334,8 @@ begin
         );
 
     with mem.result_source select mem_result <=
-        mem_load_result when RES_MEM,
-        std_ulogic_vector(unsigned(mem.pc) + 8) when RES_LINK,
+        mem_load_result when RESULT_MEMORY,
+        std_ulogic_vector(unsigned(mem.pc) + 8) when RESULT_LINK,
         mem.alu_result when others;
 
     process(clk)

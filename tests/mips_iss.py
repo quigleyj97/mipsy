@@ -9,11 +9,11 @@ class Unmodelled(Exception):
     pass
 
 
-def signed32(x: int) -> int:
-    return x - (1 << 32) if x & 0x8000_0000 else x
+def signed32(value: int) -> int:
+    return value - (1 << 32) if value & 0x8000_0000 else value
 
 
-def sext(value: int, bits: int) -> int:
+def sign_extend(value: int, bits: int) -> int:
     return (value - (1 << bits) if value >> (bits - 1) & 1 else value) & MASK
 
 
@@ -53,7 +53,7 @@ class Memory:
                 self.bytes_[(base + offset) & MASK] = data >> 8 * lane & 0xFF
 
     def nonzero(self) -> dict[int, int]:
-        return {a: b for a, b in self.bytes_.items() if b}
+        return {rs_value: rt_value for rs_value, rt_value in self.bytes_.items() if rt_value}
 
 
 @dataclass
@@ -61,17 +61,17 @@ class Machine:
     memory: Memory
     pc: int
     halt_address: int
-    regs: list[int] = field(default_factory=lambda: [0] * 32)
-    npc: int = 0
+    registers: list[int] = field(default_factory=lambda: [0] * 32)
+    next_pc: int = 0
     halted: bool = False
     retired: int = 0
 
     def __post_init__(self) -> None:
-        self.npc = self.pc + 4
+        self.next_pc = self.pc + 4
 
-    def set(self, r: int, value: int) -> None:
-        if r:
-            self.regs[r] = value & MASK
+    def set(self, register: int, value: int) -> None:
+        if register:
+            self.registers[register] = value & MASK
 
     def run(self, limit: int) -> None:
         while not self.halted:
@@ -81,29 +81,29 @@ class Machine:
 
     def step(self) -> None:
         word = self.memory.read(self.pc, 4)
-        target = self.npc + 4
+        target = self.next_pc + 4
         jump = self.execute(word)
         if jump is not None:
             target = jump
-        self.pc, self.npc = self.npc, target
+        self.pc, self.next_pc = self.next_pc, target
         self.retired += 1
 
-    def unaligned(self, op: int, address: int, rt_value: int) -> int:
+    def unaligned(self, opcode: int, address: int, rt_value: int) -> int:
         offset = address & 3
         base = address & ~3
         word = self.memory.read(base, 4)
         from_msb = offset if self.memory.big_endian else 3 - offset
-        if op == 0x22:
+        if opcode == 0x22:
             keep = (1 << 8 * from_msb) - 1
             return (word << 8 * from_msb) & MASK | rt_value & keep
         keep = MASK ^ ((1 << 8 * (from_msb + 1)) - 1)
         return word >> 8 * (3 - from_msb) | rt_value & keep
 
-    def store_unaligned(self, op: int, address: int, rt_value: int) -> None:
+    def store_unaligned(self, opcode: int, address: int, rt_value: int) -> None:
         offset = address & 3
         base = address & ~3
         from_msb = offset if self.memory.big_endian else 3 - offset
-        if op == 0x2A:
+        if opcode == 0x2A:
             lanes = 0xF >> from_msb
             data = rt_value >> 8 * from_msb
         else:
@@ -112,122 +112,122 @@ class Machine:
         self.memory.bus_write(base, lanes, data)
 
     def execute(self, word: int) -> int | None:
-        op = word >> 26
+        opcode = word >> 26
         rs = (word >> 21) & 31
         rt = (word >> 16) & 31
         rd = (word >> 11) & 31
         shift_amount = (word >> 6) & 31
-        funct = word & 63
+        function_code = word & 63
         immediate = word & 0xFFFF
-        signed_immediate = sext(immediate, 16)
-        a, b = self.regs[rs], self.regs[rt]
-        branch_target = (self.npc + (signed_immediate << 2)) & MASK
+        signed_immediate = sign_extend(immediate, 16)
+        rs_value, rt_value = self.registers[rs], self.registers[rt]
+        branch_target = (self.next_pc + (signed_immediate << 2)) & MASK
 
-        if op == 0:
-            if funct == 0x00:
-                self.set(rd, b << shift_amount)
-            elif funct == 0x02:
-                self.set(rd, b >> shift_amount)
-            elif funct == 0x03:
-                self.set(rd, signed32(b) >> shift_amount)
-            elif funct == 0x04:
-                self.set(rd, b << (a & 31))
-            elif funct == 0x06:
-                self.set(rd, b >> (a & 31))
-            elif funct == 0x07:
-                self.set(rd, signed32(b) >> (a & 31))
-            elif funct == 0x08:
-                return a
-            elif funct == 0x09:
+        if opcode == 0:
+            if function_code == 0x00:
+                self.set(rd, rt_value << shift_amount)
+            elif function_code == 0x02:
+                self.set(rd, rt_value >> shift_amount)
+            elif function_code == 0x03:
+                self.set(rd, signed32(rt_value) >> shift_amount)
+            elif function_code == 0x04:
+                self.set(rd, rt_value << (rs_value & 31))
+            elif function_code == 0x06:
+                self.set(rd, rt_value >> (rs_value & 31))
+            elif function_code == 0x07:
+                self.set(rd, signed32(rt_value) >> (rs_value & 31))
+            elif function_code == 0x08:
+                return rs_value
+            elif function_code == 0x09:
                 self.set(rd, self.pc + 8)
-                return a
-            elif funct in (0x20, 0x22):
-                exact = signed32(a) + signed32(b) if funct == 0x20 else signed32(a) - signed32(b)
+                return rs_value
+            elif function_code in (0x20, 0x22):
+                exact = signed32(rs_value) + signed32(rt_value) if function_code == 0x20 else signed32(rs_value) - signed32(rt_value)
                 if not -(2**31) <= exact < 2**31:
                     raise Unmodelled("overflow trap")
                 self.set(rd, exact)
-            elif funct == 0x21:
-                self.set(rd, a + b)
-            elif funct == 0x23:
-                self.set(rd, a - b)
-            elif funct == 0x24:
-                self.set(rd, a & b)
-            elif funct == 0x25:
-                self.set(rd, a | b)
-            elif funct == 0x26:
-                self.set(rd, a ^ b)
-            elif funct == 0x27:
-                self.set(rd, ~(a | b))
-            elif funct == 0x2A:
-                self.set(rd, int(signed32(a) < signed32(b)))
-            elif funct == 0x2B:
-                self.set(rd, int(a < b))
+            elif function_code == 0x21:
+                self.set(rd, rs_value + rt_value)
+            elif function_code == 0x23:
+                self.set(rd, rs_value - rt_value)
+            elif function_code == 0x24:
+                self.set(rd, rs_value & rt_value)
+            elif function_code == 0x25:
+                self.set(rd, rs_value | rt_value)
+            elif function_code == 0x26:
+                self.set(rd, rs_value ^ rt_value)
+            elif function_code == 0x27:
+                self.set(rd, ~(rs_value | rt_value))
+            elif function_code == 0x2A:
+                self.set(rd, int(signed32(rs_value) < signed32(rt_value)))
+            elif function_code == 0x2B:
+                self.set(rd, int(rs_value < rt_value))
             else:
-                raise Unmodelled(f"special funct {funct:#x}")
+                raise Unmodelled(f"special function_code {function_code:#x}")
             return None
 
-        if op == 1:
+        if opcode == 1:
             if rt not in (0x00, 0x01, 0x10, 0x11):
                 raise Unmodelled(f"regimm rt {rt:#x}")
             if rt & 0x10:
                 self.set(31, self.pc + 8)
-            taken = (a >> 31 == 1) if rt & 1 == 0 else (a >> 31 == 0)
+            taken = (rs_value >> 31 == 1) if rt & 1 == 0 else (rs_value >> 31 == 0)
             return branch_target if taken else None
 
-        if op in (0x02, 0x03):
-            if op == 0x03:
+        if opcode in (0x02, 0x03):
+            if opcode == 0x03:
                 self.set(31, self.pc + 8)
-            return (self.npc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2
+            return (self.next_pc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2
 
-        if 0x04 <= op <= 0x07:
+        if 0x04 <= opcode <= 0x07:
             taken = {
-                0x04: a == b,
-                0x05: a != b,
-                0x06: signed32(a) <= 0,
-                0x07: signed32(a) > 0,
-            }[op]
+                0x04: rs_value == rt_value,
+                0x05: rs_value != rt_value,
+                0x06: signed32(rs_value) <= 0,
+                0x07: signed32(rs_value) > 0,
+            }[opcode]
             return branch_target if taken else None
 
-        if op == 0x08:
-            exact = signed32(a) + signed32(signed_immediate)
+        if opcode == 0x08:
+            exact = signed32(rs_value) + signed32(signed_immediate)
             if not -(2**31) <= exact < 2**31:
                 raise Unmodelled("overflow trap")
             self.set(rt, exact)
-        elif op == 0x09:
-            self.set(rt, a + signed_immediate)
-        elif op == 0x0A:
-            self.set(rt, int(signed32(a) < signed32(signed_immediate)))
-        elif op == 0x0B:
-            self.set(rt, int(a < signed_immediate))
-        elif op == 0x0C:
-            self.set(rt, a & immediate)
-        elif op == 0x0D:
-            self.set(rt, a | immediate)
-        elif op == 0x0E:
-            self.set(rt, a ^ immediate)
-        elif op == 0x0F:
+        elif opcode == 0x09:
+            self.set(rt, rs_value + signed_immediate)
+        elif opcode == 0x0A:
+            self.set(rt, int(signed32(rs_value) < signed32(signed_immediate)))
+        elif opcode == 0x0B:
+            self.set(rt, int(rs_value < signed_immediate))
+        elif opcode == 0x0C:
+            self.set(rt, rs_value & immediate)
+        elif opcode == 0x0D:
+            self.set(rt, rs_value | immediate)
+        elif opcode == 0x0E:
+            self.set(rt, rs_value ^ immediate)
+        elif opcode == 0x0F:
             self.set(rt, immediate << 16)
-        elif op in (0x20, 0x21, 0x23, 0x24, 0x25, 0x22, 0x26):
-            address = (a + signed_immediate) & MASK
-            size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(op, 4)
-            if op in (0x22, 0x26):
-                self.set(rt, self.unaligned(op, address, b))
+        elif opcode in (0x20, 0x21, 0x23, 0x24, 0x25, 0x22, 0x26):
+            address = (rs_value + signed_immediate) & MASK
+            size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(opcode, 4)
+            if opcode in (0x22, 0x26):
+                self.set(rt, self.unaligned(opcode, address, rt_value))
             elif address % size:
                 raise Unmodelled("address error")
             else:
                 value = self.memory.read(address, size)
-                self.set(rt, sext(value, 8 * size) if op in (0x20, 0x21) else value)
-        elif op in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
-            address = (a + signed_immediate) & MASK
+                self.set(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
+        elif opcode in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
+            address = (rs_value + signed_immediate) & MASK
             if address == self.halt_address:
                 self.halted = True
-            if op in (0x2A, 0x2E):
-                self.store_unaligned(op, address, b)
+            if opcode in (0x2A, 0x2E):
+                self.store_unaligned(opcode, address, rt_value)
             else:
-                size = {0x28: 1, 0x29: 2, 0x2B: 4}[op]
+                size = {0x28: 1, 0x29: 2, 0x2B: 4}[opcode]
                 if address % size:
                     raise Unmodelled("address error")
-                self.memory.write(address, size, b)
+                self.memory.write(address, size, rt_value)
         else:
-            raise Unmodelled(f"opcode {op:#x}")
+            raise Unmodelled(f"opcode {opcode:#x}")
         return None

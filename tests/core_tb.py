@@ -23,8 +23,8 @@ DUMP_BASE = 0x7000
 HALT_ADDRESS = 0x7FFC
 MAX_CYCLES = 20_000
 
-PROLOGUE = "\n".join(f"move ${r}, $0" for r in range(1, 32))
-EPILOGUE = "\n".join(f"sw ${r}, {DUMP_BASE + 4 * r}($0)" for r in range(1, 32)) + f"""
+PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32))
+EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + f"""
 sw $0, {HALT_ADDRESS}($0)
 halt: j halt
 nop
@@ -94,8 +94,8 @@ async def check_program(dut: DUT, program: str, data: dict[int, int] | None = No
     return reference
 
 
-def dumped_register(memory: Memory, r: int) -> int:
-    return memory.read(DUMP_BASE + 4 * r, 4)
+def dumped_register(memory: Memory, register: int) -> int:
+    return memory.read(DUMP_BASE + 4 * register, 4)
 
 
 @cocotb.test()
@@ -231,24 +231,24 @@ async def byte_half_and_unaligned(dut: DUT) -> None:
 
 
 def random_program(rng: random.Random, length: int) -> tuple[str, dict[int, int]]:
-    def r() -> str:
+    def random_register() -> str:
         return f"${rng.randrange(1, 32)}"
 
     def arith() -> str:
         kind = rng.randrange(5)
         if kind == 0:
-            op = rng.choice(["addu", "subu", "and", "or", "xor", "nor", "slt", "sltu", "sllv", "srlv", "srav"])
-            return f"{op} {r()}, {r()}, {r()}"
+            mnemonic = rng.choice(["addu", "subu", "and", "or", "xor", "nor", "slt", "sltu", "sllv", "srlv", "srav"])
+            return f"{mnemonic} {random_register()}, {random_register()}, {random_register()}"
         if kind == 1:
-            op = rng.choice(["addiu", "slti", "sltiu", "andi", "ori", "xori"])
-            return f"{op} {r()}, {r()}, {rng.randrange(-0x8000, 0x8000) if op in ('addiu', 'slti', 'sltiu') else rng.randrange(0x10000)}"
+            mnemonic = rng.choice(["addiu", "slti", "sltiu", "andi", "ori", "xori"])
+            return f"{mnemonic} {random_register()}, {random_register()}, {rng.randrange(-0x8000, 0x8000) if mnemonic in ('addiu', 'slti', 'sltiu') else rng.randrange(0x10000)}"
         if kind == 2:
-            return f"{rng.choice(['sll', 'srl', 'sra'])} {r()}, {r()}, {rng.randrange(32)}"
+            return f"{rng.choice(['sll', 'srl', 'sra'])} {random_register()}, {random_register()}, {rng.randrange(32)}"
         if kind == 3:
-            return f"lui {r()}, {rng.randrange(0x10000)}"
-        op = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
-        size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(op, 1)
-        return f"{op} {r()}, {DATA_BASE + rng.randrange(0, 0x400, size)}($0)"
+            return f"lui {random_register()}, {rng.randrange(0x10000)}"
+        mnemonic = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
+        size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
+        return f"{mnemonic} {random_register()}, {DATA_BASE + rng.randrange(0, 0x400, size)}($0)"
 
     lines = [f"li ${n}, {rng.getrandbits(32)}" for n in range(1, 32)]
     label = 0
@@ -258,15 +258,15 @@ def random_program(rng: random.Random, length: int) -> tuple[str, dict[int, int]
             lines.append(arith())
         elif kind < 8:
             base = rng.randrange(1, 32)
-            op = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
-            size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(op, 1)
+            mnemonic = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
+            size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
             mask = 0x3FF & ~(size - 1)
-            lines += [f"andi ${base}, {r()}, {mask}", f"{op} {r()}, {DATA_BASE}(${base})"]
+            lines += [f"andi ${base}, {random_register()}, {mask}", f"{mnemonic} {random_register()}, {DATA_BASE}(${base})"]
         else:
-            branch = rng.choice(["beq {a}, {b}", "bne {a}, {b}", "blez {a}", "bgtz {a}", "bltz {a}",
-                                 "bgez {a}", "bltzal {a}", "bgezal {a}", "j", "jal"])
+            branch = rng.choice(["beq {rs}, {rt}", "bne {rs}, {rt}", "blez {rs}", "bgtz {rs}", "bltz {rs}",
+                                 "bgez {rs}", "bltzal {rs}", "bgezal {rs}", "j", "jal"])
             target = f"skip{label}"
-            text = branch.format(a=r(), b=r())
+            text = branch.format(rs=random_register(), rt=random_register())
             lines.append(f"{text}, {target}" if branch not in ("j", "jal") else f"{text} {target}")
             lines.append(arith())
             lines += [arith() for _ in range(rng.randrange(4))]
