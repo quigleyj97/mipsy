@@ -17,6 +17,30 @@ def sign_extend(value: int, bits: int) -> int:
     return (value - (1 << bits) if value >> (bits - 1) & 1 else value) & MASK
 
 
+MULTIPLY_DIVIDE_FUNCTION_CODES = {0x18: "mult", 0x19: "multu", 0x1A: "div", 0x1B: "divu"}
+
+
+def multiply_divide(mnemonic: str, rs_value: int, rt_value: int) -> tuple[int, int]:
+    if mnemonic in ("mult", "multu"):
+        product = signed32(rs_value) * signed32(rt_value) if mnemonic == "mult" else rs_value * rt_value
+        product &= (1 << 64) - 1
+        return product >> 32, product & MASK
+    if mnemonic == "divu":
+        if rt_value == 0:
+            return rs_value, MASK
+        return rs_value % rt_value, rs_value // rt_value
+    dividend, divisor = signed32(rs_value), signed32(rt_value)
+    if divisor == 0:
+        quotient = 1 if dividend < 0 else -1
+        remainder = dividend
+    else:
+        quotient = abs(dividend) // abs(divisor)
+        if (dividend < 0) != (divisor < 0):
+            quotient = -quotient
+        remainder = dividend - quotient * divisor
+    return remainder & MASK, quotient & MASK
+
+
 @dataclass
 class Memory:
     big_endian: bool
@@ -62,6 +86,8 @@ class Machine:
     pc: int
     halt_address: int
     registers: list[int] = field(default_factory=lambda: [0] * 32)
+    hi: int = 0
+    lo: int = 0
     next_pc: int = 0
     halted: bool = False
     retired: int = 0
@@ -141,6 +167,17 @@ class Machine:
             elif function_code == 0x09:
                 self.set(rd, self.pc + 8)
                 return rs_value
+            elif function_code == 0x10:
+                self.set(rd, self.hi)
+            elif function_code == 0x11:
+                self.hi = rs_value
+            elif function_code == 0x12:
+                self.set(rd, self.lo)
+            elif function_code == 0x13:
+                self.lo = rs_value
+            elif function_code in MULTIPLY_DIVIDE_FUNCTION_CODES:
+                mnemonic = MULTIPLY_DIVIDE_FUNCTION_CODES[function_code]
+                self.hi, self.lo = multiply_divide(mnemonic, rs_value, rt_value)
             elif function_code in (0x20, 0x22):
                 exact = signed32(rs_value) + signed32(rt_value) if function_code == 0x20 else signed32(rs_value) - signed32(rt_value)
                 if not -(2**31) <= exact < 2**31:

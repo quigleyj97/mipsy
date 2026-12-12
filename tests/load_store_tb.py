@@ -158,8 +158,8 @@ async def model_sanity(dut: DUT) -> None:
 
 @cocotb.test()
 async def unaligned_pairs_load_a_whole_word(dut: DUT) -> None:
-    rng = random.Random(0x2005)
-    stream = [rng.getrandbits(8) for _ in range(8)]
+    randomizer = random.Random(0x2005)
+    stream = [randomizer.getrandbits(8) for _ in range(8)]
     for start in range(1, 4):
         expected = ordered(stream, start, 4)
         left, right = (start, start + 3) if BIG_ENDIAN else (start + 3, start)
@@ -173,12 +173,12 @@ async def unaligned_pairs_load_a_whole_word(dut: DUT) -> None:
 
 @cocotb.test()
 async def random_against_model(dut: DUT) -> None:
-    rng = random.Random(0x2006)
+    randomizer = random.Random(0x2006)
     for _ in range(3000):
         await check(
             dut,
-            rng.choice(LOAD_MNEMONICS + STORE_MNEMONICS),
-            rng.getrandbits(2),
-            [rng.getrandbits(8) for _ in range(4)],
-            rng.getrandbits(32),
+            randomizer.choice(LOAD_MNEMONICS + STORE_MNEMONICS),
+            randomizer.getrandbits(2),
+            [randomizer.getrandbits(8) for _ in range(4)],
+            randomizer.getrandbits(32),
         )

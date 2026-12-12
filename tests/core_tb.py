@@ -23,7 +23,7 @@ DUMP_BASE = 0x7000
 HALT_ADDRESS = 0x7FFC
 MAX_CYCLES = 20_000
 
-PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32))
+PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + f"""
 sw $0, {HALT_ADDRESS}($0)
 halt: j halt
@@ -230,55 +230,99 @@ async def byte_half_and_unaligned(dut: DUT) -> None:
     await check_program(dut, "\n".join(lines), data)
 
 
-def random_program(rng: random.Random, length: int) -> tuple[str, dict[int, int]]:
+@cocotb.test()
+async def multiply_and_divide(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, -7
+        li $s1, 3
+        mult $s0, $s1
+        mflo $t0
+        mfhi $t1
+        multu $s0, $s1
+        mfhi $t2
+        mflo $t3
+        div $s0, $s1
+        mflo $t4
+        mfhi $t5
+        divu $s0, $s1
+        addiu $s2, $s1, 1
+        mflo $t6
+        mfhi $t7
+        mthi $s0
+        mtlo $s1
+        mfhi $t8
+        mflo $t9
+        div $s0, $0
+        mflo $a0
+        mfhi $a1
+        li $s3, 0x10000
+        mult $s3, $s3
+        lw $a2, 0x4000($0)
+        mfhi $a3
+        addu $v0, $a3, $a2
+        mult $s3, $s1
+        mult $s1, $s1
+        mflo $v1
+    """)
+    assert dumped_register(memory, 8) == (-21) & 0xFFFF_FFFF
+    assert dumped_register(memory, 12) == (-2) & 0xFFFF_FFFF
+    assert dumped_register(memory, 7) == 1
+
+
+def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[int, int]]:
     def random_register() -> str:
-        return f"${rng.randrange(1, 32)}"
+        return f"${randomizer.randrange(1, 32)}"
 
     def arith() -> str:
-        kind = rng.randrange(5)
+        kind = randomizer.randrange(6)
+        if kind == 5:
+            mnemonic = randomizer.choice(["mult", "multu", "div", "divu", "mfhi", "mflo", "mthi", "mtlo"])
+            if mnemonic in ("mfhi", "mflo", "mthi", "mtlo"):
+                return f"{mnemonic} {random_register()}"
+            return f"{mnemonic} {random_register()}, {random_register()}"
         if kind == 0:
-            mnemonic = rng.choice(["addu", "subu", "and", "or", "xor", "nor", "slt", "sltu", "sllv", "srlv", "srav"])
+            mnemonic = randomizer.choice(["addu", "subu", "and", "or", "xor", "nor", "slt", "sltu", "sllv", "srlv", "srav"])
             return f"{mnemonic} {random_register()}, {random_register()}, {random_register()}"
         if kind == 1:
-            mnemonic = rng.choice(["addiu", "slti", "sltiu", "andi", "ori", "xori"])
-            return f"{mnemonic} {random_register()}, {random_register()}, {rng.randrange(-0x8000, 0x8000) if mnemonic in ('addiu', 'slti', 'sltiu') else rng.randrange(0x10000)}"
+            mnemonic = randomizer.choice(["addiu", "slti", "sltiu", "andi", "ori", "xori"])
+            return f"{mnemonic} {random_register()}, {random_register()}, {randomizer.randrange(-0x8000, 0x8000) if mnemonic in ('addiu', 'slti', 'sltiu') else randomizer.randrange(0x10000)}"
         if kind == 2:
-            return f"{rng.choice(['sll', 'srl', 'sra'])} {random_register()}, {random_register()}, {rng.randrange(32)}"
+            return f"{randomizer.choice(['sll', 'srl', 'sra'])} {random_register()}, {random_register()}, {randomizer.randrange(32)}"
         if kind == 3:
-            return f"lui {random_register()}, {rng.randrange(0x10000)}"
-        mnemonic = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
+            return f"lui {random_register()}, {randomizer.randrange(0x10000)}"
+        mnemonic = randomizer.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
         size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
-        return f"{mnemonic} {random_register()}, {DATA_BASE + rng.randrange(0, 0x400, size)}($0)"
+        return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(0, 0x400, size)}($0)"
 
-    lines = [f"li ${n}, {rng.getrandbits(32)}" for n in range(1, 32)]
+    lines = [f"li ${n}, {randomizer.getrandbits(32)}" for n in range(1, 32)]
     label = 0
     while len(lines) < length:
-        kind = rng.randrange(10)
+        kind = randomizer.randrange(10)
         if kind < 6:
             lines.append(arith())
         elif kind < 8:
-            base = rng.randrange(1, 32)
-            mnemonic = rng.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
+            base = randomizer.randrange(1, 32)
+            mnemonic = randomizer.choice(["lb", "lbu", "lh", "lhu", "lw", "lwl", "lwr", "sb", "sh", "sw", "swl", "swr"])
             size = {"lh": 2, "lhu": 2, "sh": 2, "lw": 4, "sw": 4}.get(mnemonic, 1)
             mask = 0x3FF & ~(size - 1)
             lines += [f"andi ${base}, {random_register()}, {mask}", f"{mnemonic} {random_register()}, {DATA_BASE}(${base})"]
         else:
-            branch = rng.choice(["beq {rs}, {rt}", "bne {rs}, {rt}", "blez {rs}", "bgtz {rs}", "bltz {rs}",
+            branch = randomizer.choice(["beq {rs}, {rt}", "bne {rs}, {rt}", "blez {rs}", "bgtz {rs}", "bltz {rs}",
                                  "bgez {rs}", "bltzal {rs}", "bgezal {rs}", "j", "jal"])
             target = f"skip{label}"
             text = branch.format(rs=random_register(), rt=random_register())
             lines.append(f"{text}, {target}" if branch not in ("j", "jal") else f"{text} {target}")
             lines.append(arith())
-            lines += [arith() for _ in range(rng.randrange(4))]
+            lines += [arith() for _ in range(randomizer.randrange(4))]
             lines.append(f"{target}: {arith()}")
             label += 1
-    data = {DATA_BASE + 4 * i: rng.getrandbits(32) for i in range(0x100)}
+    data = {DATA_BASE + 4 * i: randomizer.getrandbits(32) for i in range(0x100)}
     return "\n".join(lines), data
 
 
 @cocotb.test()
 async def random_programs(dut: DUT) -> None:
-    rng = random.Random(0x2007 + BIG_ENDIAN)
+    randomizer = random.Random(0x2007 + BIG_ENDIAN)
     for _ in range(12):
-        program, data = random_program(rng, 300)
+        program, data = random_program(randomizer, 300)
         await check_program(dut, program, data)

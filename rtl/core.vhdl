@@ -41,6 +41,7 @@ architecture rtl of mips_core is
         shift_amount_from_rs: std_ulogic;
         result_source: result_source_t;
         memory_operation: memory_operation_t;
+        muldiv_operation: muldiv_operation_t;
     end record;
 
     constant EXECUTE_BUBBLE: execute_stage_t := (
@@ -57,14 +58,15 @@ architecture rtl of mips_core is
         operand_b_is_immediate => '0',
         shift_amount_from_rs => '0',
         result_source => RESULT_ALU,
-        memory_operation => MEMORY_NONE
+        memory_operation => MEMORY_NONE,
+        muldiv_operation => MULDIV_NONE
     );
 
     type memory_stage_t is record
         valid: std_ulogic;
         pc: word_t;
         write_register: register_address_t;
-        alu_result: word_t;
+        execute_result: word_t;
         rt_value: word_t;
         result_source: result_source_t;
         memory_operation: memory_operation_t;
@@ -74,7 +76,7 @@ architecture rtl of mips_core is
         valid => '0',
         pc => (others => '0'),
         write_register => (others => '0'),
-        alu_result => (others => '0'),
+        execute_result => (others => '0'),
         rt_value => (others => '0'),
         result_source => RESULT_ALU,
         memory_operation => MEMORY_NONE
@@ -114,6 +116,8 @@ architecture rtl of mips_core is
     signal id_memory_operation: memory_operation_t;
     signal id_branch_condition: branch_condition_t;
     signal id_jump_kind: jump_kind_t;
+    signal id_muldiv_operation: muldiv_operation_t;
+    signal id_uses_hi_lo: boolean;
 
     signal regfile_rs_value: word_t;
     signal regfile_rt_value: word_t;
@@ -132,6 +136,11 @@ architecture rtl of mips_core is
     signal ex_operand_b: word_t;
     signal ex_shift_control: register_address_t;
     signal ex_alu_result: word_t;
+    signal ex_execute_result: word_t;
+    signal ex_starts_muldiv: std_ulogic;
+    signal muldiv_busy: std_ulogic;
+    signal hi: word_t;
+    signal lo: word_t;
     signal ex_byte_enable: std_ulogic_vector(3 downto 0);
     signal ex_address_error: std_ulogic;
 
@@ -197,7 +206,7 @@ begin
             memory_operation => id_memory_operation,
             branch_condition => id_branch_condition,
             jump_kind => id_jump_kind,
-            muldiv_operation => open,
+            muldiv_operation => id_muldiv_operation,
             trap_on_overflow => open,
             exception_kind => open,
             cop0_operation => open
@@ -219,8 +228,13 @@ begin
     id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem_result);
 
     id_needs_operands_now <= id_branch_condition /= BRANCH_NONE or id_jump_kind = JUMP_REGISTER;
-    id_stall <= id_valid = '1' and id_needs_operands_now and ex.write_register /= "00000"
-                and ((id_reads_rs = '1' and ex.write_register = id_rs) or (id_reads_rt = '1' and ex.write_register = id_rt));
+    id_uses_hi_lo <= id_muldiv_operation /= MULDIV_NONE
+                     or id_result_source = RESULT_HI or id_result_source = RESULT_LO;
+    id_stall <= id_valid = '1' and (
+                    (id_needs_operands_now and ex.write_register /= "00000"
+                     and ((id_reads_rs = '1' and ex.write_register = id_rs)
+                          or (id_reads_rt = '1' and ex.write_register = id_rt)))
+                    or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE)));
 
     process(all)
     begin
@@ -262,7 +276,8 @@ begin
                     operand_b_is_immediate => id_operand_b_is_immediate,
                     shift_amount_from_rs => id_shift_amount_from_rs,
                     result_source => id_result_source,
-                    memory_operation => id_memory_operation
+                    memory_operation => id_memory_operation,
+                    muldiv_operation => id_muldiv_operation
                 );
             end if;
         end if;
@@ -297,6 +312,26 @@ begin
             address_error => ex_address_error
         );
 
+    u_muldiv: entity work.mips_muldiv
+        port map(
+            clk => clk,
+            reset => reset,
+            start => ex_starts_muldiv,
+            muldiv_operation => ex.muldiv_operation,
+            rs_value => ex_rs_value,
+            rt_value => ex_rt_value,
+            busy => muldiv_busy,
+            hi => hi,
+            lo => lo
+        );
+
+    ex_starts_muldiv <= '1' when ex.valid = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
+
+    with ex.result_source select ex_execute_result <=
+        hi when RESULT_HI,
+        lo when RESULT_LO,
+        ex_alu_result when others;
+
     data_address <= ex_alu_result;
     data_read_enable <= '1' when ex.valid = '1' and is_load(ex.memory_operation) else '0';
     data_byte_enable <= ex_byte_enable when ex.valid = '1' and ex_address_error = '0' else "0000";
@@ -311,7 +346,7 @@ begin
                     valid => '1',
                     pc => ex.pc,
                     write_register => ex.write_register,
-                    alu_result => ex_alu_result,
+                    execute_result => ex_execute_result,
                     rt_value => ex_rt_value,
                     result_source => ex.result_source,
                     memory_operation => ex.memory_operation
@@ -324,7 +359,7 @@ begin
         generic map(BIG_ENDIAN => BIG_ENDIAN)
         port map(
             memory_operation => mem.memory_operation,
-            byte_offset => mem.alu_result(1 downto 0),
+            byte_offset => mem.execute_result(1 downto 0),
             register_value => mem.rt_value,
             bus_read_data => data_read_data,
             bus_byte_enable => open,
@@ -336,7 +371,7 @@ begin
     with mem.result_source select mem_result <=
         mem_load_result when RESULT_MEMORY,
         std_ulogic_vector(unsigned(mem.pc) + 8) when RESULT_LINK,
-        mem.alu_result when others;
+        mem.execute_result when others;
 
     process(clk)
     begin

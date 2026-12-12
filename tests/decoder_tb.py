@@ -172,14 +172,14 @@ async def check(dut: DUT, word: int) -> None:
     assert not diff, f"instruction {word:#010x}: (got, expected) {diff}"
 
 
-def every_mnemonic(rng: random.Random) -> list[int]:
+def every_mnemonic(randomizer: random.Random) -> list[int]:
     def random_register() -> int:
-        return rng.getrandbits(5)
+        return randomizer.getrandbits(5)
 
     words = [asm.r_type(f, random_register(), random_register(), random_register(), random_register()) for f in asm.FUNCTION_CODES.values()]
-    words += [asm.i_type(opcode, random_register(), random_register(), rng.getrandbits(16)) for opcode in asm.IMMEDIATE_OPCODES.values()]
-    words += [asm.j_type(opcode, rng.getrandbits(26)) for opcode in asm.JUMP_OPCODES.values()]
-    words += [asm.regimm(name, random_register(), rng.getrandbits(16)) for name in asm.REGIMM_CONDITION_CODES]
+    words += [asm.i_type(opcode, random_register(), random_register(), randomizer.getrandbits(16)) for opcode in asm.IMMEDIATE_OPCODES.values()]
+    words += [asm.j_type(opcode, randomizer.getrandbits(26)) for opcode in asm.JUMP_OPCODES.values()]
+    words += [asm.regimm(name, random_register(), randomizer.getrandbits(16)) for name in asm.REGIMM_CONDITION_CODES]
     words += [asm.mfc0(random_register(), random_register()), asm.mtc0(random_register(), random_register()), asm.rfe()]
     return words
 
@@ -208,28 +208,28 @@ async def directed_examples(dut: DUT) -> None:
 
 @cocotb.test()
 async def every_instruction(dut: DUT) -> None:
-    rng = random.Random(0x2002)
+    randomizer = random.Random(0x2002)
     for _ in range(20):
-        for word in every_mnemonic(rng):
+        for word in every_mnemonic(randomizer):
             await check(dut, word)
 
 
 @cocotb.test()
 async def every_opcode_and_funct(dut: DUT) -> None:
-    rng = random.Random(0x2003)
+    randomizer = random.Random(0x2003)
     for opcode in range(64):
         for _ in range(8):
-            await check(dut, opcode << 26 | rng.getrandbits(26))
+            await check(dut, opcode << 26 | randomizer.getrandbits(26))
     for function_code in range(64):
-        await check(dut, function_code | rng.getrandbits(20) << 6)
+        await check(dut, function_code | randomizer.getrandbits(20) << 6)
     for rt in range(32):
-        await check(dut, 1 << 26 | rt << 16 | rng.getrandbits(16) | rng.getrandbits(5) << 21)
+        await check(dut, 1 << 26 | rt << 16 | randomizer.getrandbits(16) | randomizer.getrandbits(5) << 21)
     for rs in range(32):
-        await check(dut, 0x10 << 26 | rs << 21 | rng.getrandbits(21))
+        await check(dut, 0x10 << 26 | rs << 21 | randomizer.getrandbits(21))
 
 
 @cocotb.test()
 async def random_words(dut: DUT) -> None:
-    rng = random.Random(0x2004)
+    randomizer = random.Random(0x2004)
     for _ in range(3000):
-        await check(dut, rng.getrandbits(32))
+        await check(dut, randomizer.getrandbits(32))
