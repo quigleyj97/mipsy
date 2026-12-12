@@ -133,6 +133,11 @@ begin
                 if bad_virtual_address_valid = '1' then
                     bad_virtual_address_register <= bad_virtual_address;
                 end if;
+                if exception_code = EXCEPTION_CODE_TLB_MODIFICATION or exception_code = EXCEPTION_CODE_TLB_LOAD
+                   or exception_code = EXCEPTION_CODE_TLB_STORE then
+                    bad_virtual_page_number <= bad_virtual_address(30 downto 12);
+                    entry_high_register(31 downto 12) <= bad_virtual_address(31 downto 12);
+                end if;
             elsif operation_enable = '1' then
                 case cop0_operation is
                     when COP0_MTC0 =>

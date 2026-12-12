@@ -46,6 +46,8 @@ architecture rtl of mips_core is
         memory_operation: memory_operation_t;
         muldiv_operation: muldiv_operation_t;
         in_delay_slot: std_ulogic;
+        fetch_tlb_exception: std_ulogic;
+        fetch_tlb_refill: std_ulogic;
         trap_on_overflow: std_ulogic;
         exception_kind: exception_kind_t;
         cop0_operation: cop0_operation_t;
@@ -72,6 +74,8 @@ architecture rtl of mips_core is
         memory_operation => MEMORY_NONE,
         muldiv_operation => MULDIV_NONE,
         in_delay_slot => '0',
+        fetch_tlb_exception => '0',
+        fetch_tlb_refill => '0',
         trap_on_overflow => '0',
         exception_kind => EXCEPTION_NONE,
         cop0_operation => COP0_NONE,
@@ -109,11 +113,22 @@ architecture rtl of mips_core is
 
     signal pc: word_t;
     signal pc_next: word_t;
+    signal fetch_address: word_t;
+    signal fetch_physical_address: word_t;
+    signal next_fetch_tlb_exception: std_ulogic;
+    signal next_fetch_tlb_refill: std_ulogic;
+    signal fetch_tlb_exception: std_ulogic;
+    signal fetch_tlb_refill: std_ulogic;
+    signal instruction_lookup_page: std_ulogic_vector(19 downto 0);
+    signal instruction_lookup_hit: std_ulogic;
+    signal instruction_lookup_entry_low: word_t;
 
     signal id_valid: std_ulogic;
     signal id_pc: word_t;
     signal id_instruction: word_t;
     signal id_in_delay_slot: std_ulogic;
+    signal id_fetch_tlb_exception: std_ulogic;
+    signal id_fetch_tlb_refill: std_ulogic;
 
     alias id_rs is id_instruction(25 downto 21);
     alias id_rt is id_instruction(20 downto 16);
@@ -169,6 +184,8 @@ architecture rtl of mips_core is
     signal ex_fetch_address_error: boolean;
     signal ex_data_address_error: boolean;
     signal ex_exception: boolean;
+    signal ex_early_exception: boolean;
+    signal ex_early_commits: std_ulogic;
     signal ex_exception_code: exception_code_t;
     signal ex_exception_coprocessor: std_ulogic_vector(1 downto 0);
     signal ex_bad_virtual_address_valid: std_ulogic;
@@ -176,6 +193,14 @@ architecture rtl of mips_core is
     signal ex_exception_program_counter: word_t;
     signal ex_commits: std_ulogic;
     signal ex_exception_taken: std_ulogic;
+    signal ex_exception_refill: boolean;
+    signal ex_is_store: boolean;
+    signal ex_data_mapped: boolean;
+    signal ex_data_tlb_exception: boolean;
+    signal ex_data_tlb_modification: boolean;
+    signal data_lookup_page: std_ulogic_vector(19 downto 0);
+    signal data_lookup_hit: std_ulogic;
+    signal data_lookup_entry_low: word_t;
     signal exception_vector: word_t;
 
     signal cop0_read_data: word_t;
@@ -218,6 +243,24 @@ architecture rtl of mips_core is
         return register_value;
     end function;
 
+    function is_mapped(address: word_t) return boolean is
+    begin
+        return address(31) = '0' or address(30) = '1';
+    end function;
+
+    function unmapped_physical_address(address: word_t) return word_t is
+    begin
+        return "000" & address(28 downto 0);
+    end function;
+
+    function translated_address(address: word_t; matching_entry_low: word_t) return word_t is
+    begin
+        if is_mapped(address) then
+            return matching_entry_low(31 downto 12) & address(11 downto 0);
+        end if;
+        return unmapped_physical_address(address);
+    end function;
+
     function matches(register_address: register_address_t; stage_write_register: register_address_t) return std_ulogic is
     begin
         if stage_write_register /= "00000" and stage_write_register = register_address then
@@ -227,28 +270,48 @@ architecture rtl of mips_core is
     end function;
 begin
 
-    instruction_address <= pc_next;
+    fetch_address <= pc when id_stall else
+                     id_target when id_redirect else
+                     std_ulogic_vector(unsigned(pc) + 4);
 
     pc_next <= RESET_VECTOR when reset = '1' else
                exception_vector when ex_exception else
-               pc when id_stall else
-               id_target when id_redirect else
-               std_ulogic_vector(unsigned(pc) + 4);
+               fetch_address;
+
+    instruction_lookup_page <= fetch_address(31 downto 12);
+    fetch_physical_address <= translated_address(fetch_address, instruction_lookup_entry_low);
+    instruction_address <= unmapped_physical_address(RESET_VECTOR) when reset = '1' else
+                           unmapped_physical_address(exception_vector) when ex_exception else
+                           fetch_physical_address;
+
+    next_fetch_tlb_exception <= '1' when reset = '0' and not ex_exception and is_mapped(fetch_address)
+                                         and (instruction_lookup_hit = '0' or instruction_lookup_entry_low(9) = '0')
+                                else '0';
+    next_fetch_tlb_refill <= '1' when instruction_lookup_hit = '0' and fetch_address(31) = '0' else '0';
 
     process(clk)
     begin
         if rising_edge(clk) then
             pc <= pc_next;
-            if reset = '1' or ex_exception then
-                id_valid <= '0';
-                id_in_delay_slot <= '0';
+            fetch_tlb_exception <= next_fetch_tlb_exception;
+            fetch_tlb_refill <= next_fetch_tlb_refill;
+            if reset = '1' then
                 id_pc <= (others => '0');
                 id_instruction <= (others => '0');
             elsif not id_stall then
-                id_valid <= '1';
-                id_in_delay_slot <= id_valid and id_is_control_transfer;
                 id_pc <= pc;
                 id_instruction <= instruction_data;
+            end if;
+            if reset = '1' or ex_exception then
+                id_valid <= '0';
+                id_in_delay_slot <= '0';
+                id_fetch_tlb_exception <= '0';
+                id_fetch_tlb_refill <= '0';
+            elsif not id_stall then
+                id_valid <= '1';
+                id_in_delay_slot <= id_valid and id_is_control_transfer;
+                id_fetch_tlb_exception <= fetch_tlb_exception;
+                id_fetch_tlb_refill <= fetch_tlb_refill;
             end if;
         end if;
     end process;
@@ -326,7 +389,7 @@ begin
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or id_valid = '0' or id_stall or ex_exception then
+            if reset = '1' then
                 ex <= EXECUTE_BUBBLE;
             else
                 ex <= (
@@ -348,12 +411,19 @@ begin
                     memory_operation => id_memory_operation,
                     muldiv_operation => id_muldiv_operation,
                     in_delay_slot => id_in_delay_slot,
+                    fetch_tlb_exception => id_fetch_tlb_exception,
+                    fetch_tlb_refill => id_fetch_tlb_refill,
                     trap_on_overflow => id_trap_on_overflow,
                     exception_kind => id_exception_kind,
                     cop0_operation => id_cop0_operation,
                     cop0_register => id_cop0_register,
                     coprocessor_number => id_coprocessor_number
                 );
+                if id_valid = '0' or id_stall or ex_exception then
+                    ex.valid <= '0';
+                    ex.write_register <= "00000";
+                    ex.muldiv_operation <= MULDIV_NONE;
+                end if;
             end if;
         end if;
     end process;
@@ -408,16 +478,30 @@ begin
     ex_data_address_error <= ex.memory_operation /= MEMORY_NONE
                              and (ex_address_error = '1' or (kernel_mode = '0' and ex_alu_result(31) = '1'));
 
+    data_lookup_page <= ex_alu_result(31 downto 12);
+    ex_is_store <= ex.memory_operation /= MEMORY_NONE and not is_load(ex.memory_operation);
+    ex_data_mapped <= is_mapped(ex_alu_result);
+    ex_data_tlb_modification <= ex_is_store and data_lookup_entry_low(10) = '0';
+    ex_data_tlb_exception <= ex.memory_operation /= MEMORY_NONE and ex_data_mapped
+                             and (data_lookup_hit = '0' or data_lookup_entry_low(9) = '0' or ex_data_tlb_modification);
+
     process(all)
     begin
         ex_exception <= ex.valid = '1';
+        ex_early_exception <= ex.valid = '1';
         ex_exception_coprocessor <= "00";
+        ex_exception_refill <= false;
         ex_bad_virtual_address_valid <= '0';
         ex_bad_virtual_address <= ex_alu_result;
         if interrupt_requested = '1' then
             ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
         elsif ex_fetch_address_error then
             ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
+            ex_bad_virtual_address_valid <= '1';
+            ex_bad_virtual_address <= ex.pc;
+        elsif ex.fetch_tlb_exception = '1' then
+            ex_exception_code <= EXCEPTION_CODE_TLB_LOAD;
+            ex_exception_refill <= ex.fetch_tlb_refill = '1';
             ex_bad_virtual_address_valid <= '1';
             ex_bad_virtual_address <= ex.pc;
         elsif ex.exception_kind = EXCEPTION_SYSCALL then
@@ -432,31 +516,51 @@ begin
         elsif ex.cop0_operation /= COP0_NONE and cop0_usable = '0' then
             ex_exception_code <= EXCEPTION_CODE_COPROCESSOR_UNUSABLE;
         elsif ex.trap_on_overflow = '1' and ex_alu_overflow = '1' then
+            ex_early_exception <= false;
             ex_exception_code <= EXCEPTION_CODE_OVERFLOW;
         elsif ex_data_address_error then
+            ex_early_exception <= false;
             if is_load(ex.memory_operation) then
                 ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
             else
                 ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_STORE;
             end if;
             ex_bad_virtual_address_valid <= '1';
+        elsif ex_data_tlb_exception then
+            ex_early_exception <= false;
+            if data_lookup_hit = '0' then
+                ex_exception_refill <= ex_alu_result(31) = '0';
+            end if;
+            if data_lookup_hit = '1' and data_lookup_entry_low(9) = '1' then
+                ex_exception_code <= EXCEPTION_CODE_TLB_MODIFICATION;
+            elsif ex_is_store then
+                ex_exception_code <= EXCEPTION_CODE_TLB_STORE;
+            else
+                ex_exception_code <= EXCEPTION_CODE_TLB_LOAD;
+            end if;
+            ex_bad_virtual_address_valid <= '1';
         else
             ex_exception <= false;
+            ex_early_exception <= false;
             ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
         end if;
     end process;
 
     ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';
+    ex_early_commits <= '1' when ex.valid = '1' and not ex_early_exception else '0';
     ex_exception_taken <= '1' when ex_exception else '0';
     ex_exception_program_counter <= std_ulogic_vector(unsigned(ex.pc) - 4) when ex.in_delay_slot = '1' else ex.pc;
-    exception_vector <= BOOT_EXCEPTION_VECTOR when boot_exception_vectors = '1' else GENERAL_EXCEPTION_VECTOR;
+    exception_vector <= BOOT_USER_TLB_MISS_VECTOR when ex_exception_refill and boot_exception_vectors = '1' else
+                        USER_TLB_MISS_VECTOR when ex_exception_refill else
+                        BOOT_EXCEPTION_VECTOR when boot_exception_vectors = '1' else
+                        GENERAL_EXCEPTION_VECTOR;
 
     u_cop0: entity work.mips_cop0
         port map(
             clk => clk,
             reset => reset,
             cop0_operation => ex.cop0_operation,
-            operation_enable => ex_commits,
+            operation_enable => ex_early_commits,
             register_address => ex.cop0_register,
             write_data => ex_rt_value,
             read_data => cop0_read_data,
@@ -494,10 +598,16 @@ begin
             tlb_read_entry_high => tlb_read_entry_high,
             tlb_read_entry_low => tlb_read_entry_low,
             probe_hit => probe_hit,
-            probe_index => probe_index
+            probe_index => probe_index,
+            instruction_lookup_page => instruction_lookup_page,
+            instruction_lookup_hit => instruction_lookup_hit,
+            instruction_lookup_entry_low => instruction_lookup_entry_low,
+            data_lookup_page => data_lookup_page,
+            data_lookup_hit => data_lookup_hit,
+            data_lookup_entry_low => data_lookup_entry_low
         );
 
-    ex_starts_muldiv <= '1' when ex_commits = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
+    ex_starts_muldiv <= '1' when ex_early_commits = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
 
     with ex.result_source select ex_execute_result <=
         hi when RESULT_HI,
@@ -506,14 +616,14 @@ begin
         std_ulogic_vector(unsigned(ex.pc) + 8) when RESULT_LINK,
         ex_alu_result when others;
 
-    data_address <= ex_alu_result;
+    data_address <= translated_address(ex_alu_result, data_lookup_entry_low);
     data_read_enable <= '1' when ex_commits = '1' and is_load(ex.memory_operation) else '0';
     data_byte_enable <= ex_byte_enable when ex_commits = '1' else "0000";
 
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or ex_commits = '0' then
+            if reset = '1' then
                 mem <= MEMORY_BUBBLE;
             else
                 mem <= (
@@ -523,6 +633,10 @@ begin
                     rt_value => ex_rt_value,
                     memory_operation => ex.memory_operation
                 );
+                if ex_commits = '0' then
+                    mem.valid <= '0';
+                    mem.write_register <= "00000";
+                end if;
             end if;
         end if;
     end process;

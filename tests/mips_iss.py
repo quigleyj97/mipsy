@@ -6,6 +6,9 @@ MASK = 0xFFFF_FFFF
 
 
 EXCEPTION_CODE_INTERRUPT = 0
+EXCEPTION_CODE_TLB_MODIFICATION = 1
+EXCEPTION_CODE_TLB_LOAD = 2
+EXCEPTION_CODE_TLB_STORE = 3
 EXCEPTION_CODE_ADDRESS_ERROR_LOAD = 4
 EXCEPTION_CODE_ADDRESS_ERROR_STORE = 5
 EXCEPTION_CODE_SYSCALL = 8
@@ -29,6 +32,9 @@ STATUS_WRITABLE_BITS = 0xF040_FF3F
 STATUS_AT_RESET = 0x0040_0000
 GENERAL_EXCEPTION_VECTOR = 0x8000_0080
 BOOT_EXCEPTION_VECTOR = 0xBFC0_0180
+USER_TLB_MISS_VECTOR = 0x8000_0000
+BOOT_USER_TLB_MISS_VECTOR = 0xBFC0_0100
+TLB_EXCEPTION_CODES = {EXCEPTION_CODE_TLB_MODIFICATION, EXCEPTION_CODE_TLB_LOAD, EXCEPTION_CODE_TLB_STORE}
 PROCESSOR_ID = 0x0000_0100
 COPROCESSOR_OPCODES = {0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B}
 
@@ -41,11 +47,12 @@ TLBR, TLBWI, TLBWR, TLBP, RFE = 0x01, 0x02, 0x06, 0x08, 0x10
 
 
 class Trap(Exception):
-    def __init__(self, code: int, bad_address: int | None = None, coprocessor: int = 0) -> None:
+    def __init__(self, code: int, bad_address: int | None = None, coprocessor: int = 0, refill: bool = False) -> None:
         super().__init__(code)
         self.code = code
         self.bad_address = bad_address
         self.coprocessor = coprocessor
+        self.refill = refill
 
 
 def signed32(value: int) -> int:
@@ -191,7 +198,7 @@ class Machine:
                 raise Trap(EXCEPTION_CODE_INTERRUPT)
             if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
                 raise Trap(EXCEPTION_CODE_ADDRESS_ERROR_LOAD, bad_address=self.pc)
-            word = self.memory.read(self.pc, 4)
+            word = self.memory.read(self.translate(self.pc, store=False), 4)
             target = self.next_pc + 4
             jump = self.execute(word)
         except Trap as trap:
@@ -209,8 +216,15 @@ class Machine:
         self.exception_coprocessor = trap.coprocessor
         if trap.bad_address is not None:
             self.bad_virtual_address = trap.bad_address
+        if trap.code in TLB_EXCEPTION_CODES:
+            self.bad_virtual_page_number = trap.bad_address >> 12 & 0x7_FFFF
+            self.entry_high = self.entry_high & 0xFFF | trap.bad_address & 0xFFFF_F000
         self.status = self.status & ~0x3F | (self.status << 2) & 0x3C
-        vector = BOOT_EXCEPTION_VECTOR if self.status >> 22 & 1 else GENERAL_EXCEPTION_VECTOR
+        boot = bool(self.status >> 22 & 1)
+        if trap.refill:
+            vector = BOOT_USER_TLB_MISS_VECTOR if boot else USER_TLB_MISS_VECTOR
+        else:
+            vector = BOOT_EXCEPTION_VECTOR if boot else GENERAL_EXCEPTION_VECTOR
         self.pc, self.next_pc = vector, vector + 4
         self.previous_was_control_transfer = False
 
@@ -244,16 +258,33 @@ class Machine:
         elif register == COP0_ENTRY_HIGH:
             self.entry_high = value & ENTRY_HIGH_WRITABLE_BITS
 
-    def probe(self) -> int | None:
-        page, process_id = self.entry_high >> 12, self.entry_high >> 6 & 63
+    def matching_entry(self, page: int) -> int | None:
+        process_id = self.entry_high >> 6 & 63
         matches = [
             position
             for position, (high, low) in enumerate(self.tlb)
             if high >> 12 == page and (low >> 8 & 1 or high >> 6 & 63 == process_id)
         ]
         if len(matches) > 1:
-            raise RuntimeError(f"TLB entries {matches} all match {self.entry_high:#010x}")
+            raise RuntimeError(f"TLB entries {matches} all match page {page:#07x}")
         return matches[0] if matches else None
+
+    def probe(self) -> int | None:
+        return self.matching_entry(self.entry_high >> 12)
+
+    def translate(self, address: int, store: bool) -> int:
+        if address >> 29 in (4, 5):
+            return address & 0x1FFF_FFFF
+        position = self.matching_entry(address >> 12)
+        code = EXCEPTION_CODE_TLB_STORE if store else EXCEPTION_CODE_TLB_LOAD
+        if position is None:
+            raise Trap(code, bad_address=address, refill=not address >> 31)
+        entry_low = self.tlb[position][1]
+        if not entry_low >> 9 & 1:
+            raise Trap(code, bad_address=address)
+        if store and not entry_low >> 10 & 1:
+            raise Trap(EXCEPTION_CODE_TLB_MODIFICATION, bad_address=address)
+        return entry_low & 0xFFFF_F000 | address & 0xFFF
 
     def check_data_address(self, address: int, size: int, store: bool) -> None:
         if address % size or (self.user_mode and address & 0x8000_0000):
@@ -433,21 +464,23 @@ class Machine:
             address = (rs_value + signed_immediate) & MASK
             size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(opcode, 4)
             self.check_data_address(address, 1 if opcode in (0x22, 0x26) else size, store=False)
+            physical_address = self.translate(address, store=False)
             if opcode in (0x22, 0x26):
-                self.set(rt, self.unaligned(opcode, address, rt_value))
+                self.set(rt, self.unaligned(opcode, physical_address, rt_value))
             else:
-                value = self.memory.read(address, size)
+                value = self.memory.read(physical_address, size)
                 self.set(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
         elif opcode in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
             address = (rs_value + signed_immediate) & MASK
             size = {0x28: 1, 0x29: 2, 0x2B: 4}.get(opcode, 1)
             self.check_data_address(address, size, store=True)
+            physical_address = self.translate(address, store=True)
             if address == self.halt_address:
                 self.halted = True
             if opcode in (0x2A, 0x2E):
-                self.store_unaligned(opcode, address, rt_value)
+                self.store_unaligned(opcode, physical_address, rt_value)
             else:
-                self.memory.write(address, size, rt_value)
+                self.memory.write(physical_address, size, rt_value)
         elif opcode == 0x10:
             self.cop0_instruction(word)
         elif opcode in COPROCESSOR_OPCODES:

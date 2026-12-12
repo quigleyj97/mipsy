@@ -25,9 +25,27 @@ EXCEPTION_LOG = 0x5000
 DUMP_BASE = 0x7000
 COP0_DUMP = 0x7080
 HALT_ADDRESS = 0x7FFC
+REFILL_COUNT = 0x7FF0
+WIRED_MAPPINGS = {
+    2: (0x0000_2000, 0x0000_2100),
+    3: (0x0000_3000, 0x0000_3300),
+    4: (0x0000_4000, 0x0000_4700),
+    5: (0x0000_5000, 0x0000_5700),
+    6: (0x0000_6000, 0x0000_6700),
+    7: (0x0000_7000, 0x0000_7700),
+}
 MAX_CYCLES = 20_000
 
+USER_TLB_MISS_HANDLER = f"""
+    lw $k0, {REFILL_COUNT}($0)
+    addiu $k0, $k0, 1
+    sw $k0, {REFILL_COUNT}($0)
+    j general_exception
+    nop
+"""
+
 EXCEPTION_HANDLER = f"""
+general_exception:
     lw $k0, {EXCEPTION_LOG}($0)
     addiu $k0, $k0, 16
     sw $k0, {EXCEPTION_LOG}($0)
@@ -42,15 +60,21 @@ EXCEPTION_HANDLER = f"""
     mfc0 $k1, $13
     andi $k0, $k1, 0x7c
     beq $k0, $0, resume_interrupted
-    addiu $k0, $k0, -16
-    bne $k0, $0, not_fetch_error
+    addiu $k1, $k0, -8
+    beq $k1, $0, check_fetch_error
+    addiu $k1, $k0, -16
+    bne $k1, $0, resume_after
+    nop
+check_fetch_error:
     mfc0 $k0, $14
     mfc0 $k1, $8
-    bne $k0, $k1, not_fetch_error
-    mfc0 $k1, $13
+    bne $k0, $k1, resume_after
+    nop
     jr $ra
     rfe
-not_fetch_error:
+resume_after:
+    mfc0 $k0, $14
+    mfc0 $k1, $13
     bltz $k1, skip_branch
     nop
     addiu $k0, $k0, 4
@@ -83,21 +107,56 @@ def read_or_zero(signal: LogicArrayObject) -> int:
     return value.to_unsigned() if value.is_resolvable else 0
 
 
+def physical_address(address: int) -> int:
+    return address & 0x1FFF_FFFF if address >> 29 in (4, 5) else address
+
+
+def wired_mapping_source() -> str:
+    return "\n".join(
+        f"li $t0, {index << 8}\nmtc0 $t0, $0\nli $t0, {entry_high}\nmtc0 $t0, $10\n"
+        f"li $t0, {entry_low}\nmtc0 $t0, $2\ntlbwi"
+        for index, (entry_high, entry_low) in WIRED_MAPPINGS.items()
+    )
+
+
 def boot_source(code_base: int) -> str:
     return f"""
+    j boot
+    nop
+    .org {RESET_VECTOR + 0x100}
+    {USER_TLB_MISS_HANDLER}
+    .org {RESET_VECTOR + 0x180}
+    {EXCEPTION_HANDLER}
+boot:
+    move $t3, $0
+    li $t1, 64
+    lui $t2, 0xc000
+clear_tlb:
+    sll $t0, $t3, 8
+    mtc0 $t0, $0
+    sll $t0, $t3, 12
+    addu $t0, $t0, $t2
+    mtc0 $t0, $10
+    mtc0 $0, $2
+    tlbwi
+    addiu $t3, $t3, 1
+    bne $t3, $t1, clear_tlb
+    nop
+    {wired_mapping_source()}
+    mtc0 $0, $0
+    mtc0 $0, $2
+    mtc0 $0, $10
     lui $k0, {code_base >> 16}
     ori $k0, $k0, {code_base & 0xFFFF}
     jr $k0
     nop
-    .org {RESET_VECTOR + 0x180}
-    {EXCEPTION_HANDLER}
     """
 
 
 def build_memory(program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE) -> Memory:
     memory = Memory(BIG_ENDIAN)
-    memory.load_words(RESET_VECTOR, assemble(boot_source(code_base), RESET_VECTOR))
-    memory.load_words(code_base, assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base))
+    memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base), RESET_VECTOR))
+    memory.load_words(physical_address(code_base), assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base))
     for address, word in data.items():
         memory.write(address, 4, word)
     return memory
@@ -488,7 +547,7 @@ async def hardware_interrupt(dut: DUT) -> None:
     memory = build_memory(program, {})
 
     def raise_line_until_handled(cycle: int, memory: Memory) -> int:
-        return int(cycle >= 120 and memory.read(EXCEPTION_LOG + 4, 4) == 0)
+        return int(cycle >= 1200 and memory.read(EXCEPTION_LOG + 4, 4) == 0)
 
     await run_dut(dut, memory, raise_line_until_handled)
     log = exception_log(memory)
@@ -502,7 +561,7 @@ async def hardware_interrupt(dut: DUT) -> None:
 @cocotb.test()
 async def tlb_registers_and_instructions(dut: DUT) -> None:
     memory = await check_program(dut, """
-        li $s1, 0
+        li $s1, 8
         li $s2, 64
         lui $s3, 0x1000
     fill:
@@ -523,7 +582,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         bne $s1, $s2, fill
         nop
 
-        li $t0, 0x500
+        li $t0, 0x800
         mtc0 $t0, $0
         tlbr
         mfc0 $t1, $10
@@ -553,7 +612,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         tlbp
         mfc0 $t1, $0
         sw $t1, 0x4318($0)
-        li $t0, 0x00007000
+        li $t0, 0x00001000
         mtc0 $t0, $10
         tlbp
         mfc0 $t1, $0
@@ -631,12 +690,94 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         move $s5, $0
     """)
     stored = [memory.read(0x4300 + 4 * offset, 4) for offset in range(22)]
-    assert stored[0:4] == [0x1000_5140, 0x0001_4500, 0x1003_FFC0, 0x000F_CF00], [hex(word) for word in stored[0:4]]
+    assert stored[0:4] == [0x1000_8200, 0x0002_0800, 0x1003_FFC0, 0x000F_CF00], [hex(word) for word in stored[0:4]]
     assert stored[4:8] == [0x0000_0A00, 0x8000_0A00, 0x0000_0B00, 0x8000_0B00], [hex(word) for word in stored[4:8]]
     assert stored[8:12] == [0x8000_3F00, 0xFFFF_FF00, 0xFFE0_0000, 0xFFFF_FFC0], [hex(word) for word in stored[8:12]]
     assert stored[12:15] == [0, 1, 0]
     assert stored[16:20] == [0, 0, 0x2000_00C0, 0x1234_5F00], [hex(word) for word in stored[16:20]]
     assert stored[20:22] == [8, 63], stored[20:22]
+
+
+@cocotb.test()
+async def address_translation(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 0x800
+        mtc0 $t0, $0
+        li $t0, 0x00010140
+        mtc0 $t0, $10
+        li $t0, 0x00004600
+        mtc0 $t0, $2
+        tlbwi
+        li $t0, 0x900
+        mtc0 $t0, $0
+        li $t0, 0x00020000
+        mtc0 $t0, $10
+        li $t0, 0x1fc01300
+        mtc0 $t0, $2
+        tlbwi
+        li $t0, 0x00000140
+        mtc0 $t0, $10
+
+        li $s0, 0x00010000
+        li $t1, 0x5a5a1234
+        sw $t1, 0x20($s0)
+        lw $t2, 0x4020($0)
+        sw $t2, 0x4500($0)
+        lw $t3, 0x24($s0)
+        sw $t3, 0x4504($0)
+
+        li $t0, 0x00000180
+        mtc0 $t0, $10
+        lw $t3, 0x20($s0)
+        mfc0 $t4, $4
+        sw $t4, 0x4508($0)
+        mfc0 $t5, $10
+        sw $t5, 0x450c($0)
+        mtc0 $0, $10
+
+        sw $t1, 0x3010($0)
+        lw $t6, 0x3010($0)
+        lw $t7, 0x2000($0)
+        sw $t7, 0x2004($0)
+        lw $t8, 0x1008($0)
+        sh $t8, 0x100a($0)
+        lui $s1, 0xc000
+        lw $t9, 0($s1)
+        lui $s1, 0xd000
+        sb $t9, 3($s1)
+
+        li $t9, 0x1000
+        jalr $t9
+        nop
+        lui $t9, 0xd000
+        jalr $t9
+        nop
+        li $t9, 0x2000
+        jalr $t9
+        nop
+
+        la $t0, aliased
+        andi $t0, $t0, 0xfff
+        lui $t1, 2
+        or $t0, $t0, $t1
+        jalr $t0
+        nop
+        b done
+        nop
+    aliased:
+        addiu $s5, $s5, 1
+        jr $ra
+        addiu $s6, $s6, 2
+    done:
+        nop
+    """, {0x4024: 0xCAFE_F00D})
+    log = exception_log(memory)
+    codes = [entry["cause"] >> 2 & 31 for entry in log]
+    assert codes == [2, 1, 2, 3, 2, 3, 2, 3, 2, 2, 2], codes
+    assert [entry["bad_virtual_address"] for entry in log][:3] == [0x0001_0020, 0x0000_3010, 0x0000_2000]
+    assert memory.read(REFILL_COUNT, 4) == 4
+    assert [memory.read(0x4500 + 4 * offset, 4) for offset in range(4)] == [0x5A5A_1234, 0xCAFE_F00D, 0x40, 0x0001_0180]
+    assert dumped_register(memory, 21) == 1 and dumped_register(memory, 22) == 2
 
 
 PROGRAM_REGISTERS = [register for register in range(1, 32) if register not in (26, 27)]
@@ -670,7 +811,7 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
         return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(0, 0x400, size)}($0)"
 
     def exceptional() -> str:
-        kind = randomizer.randrange(8)
+        kind = randomizer.randrange(9)
         if kind == 0:
             return f"{randomizer.choice(['add', 'sub'])} {random_register()}, {random_register()}, {random_register()}"
         if kind == 1:
@@ -686,6 +827,11 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
             return f"mfc0 {random_register()}, ${randomizer.choice([0, 2, 4, 8, 10, 12, 13, 14, 15])}"
         if kind == 6:
             return "rfe"
+        if kind == 7:
+            mnemonic = randomizer.choice(["lw", "lh", "lbu", "sw", "sh", "sb"])
+            size = {"lw": 4, "sw": 4, "lh": 2, "sh": 2}.get(mnemonic, 1)
+            page = randomizer.choice([0x1000, 0x2000, 0x3000, -0x8000])
+            return f"{mnemonic} {random_register()}, {page + randomizer.randrange(0, 0x400, size)}($0)"
         return f"add {random_register()}, $0, {random_register()}"
 
     lines = [f"li ${register}, {randomizer.getrandbits(32)}" for register in PROGRAM_REGISTERS]

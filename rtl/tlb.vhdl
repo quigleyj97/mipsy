@@ -13,7 +13,13 @@ entity mips_tlb is
         tlb_read_entry_high: out std_ulogic_vector(31 downto 0);
         tlb_read_entry_low: out std_ulogic_vector(31 downto 0);
         probe_hit: out std_ulogic;
-        probe_index: out std_ulogic_vector(5 downto 0)
+        probe_index: out std_ulogic_vector(5 downto 0);
+        instruction_lookup_page: in std_ulogic_vector(19 downto 0);
+        instruction_lookup_hit: out std_ulogic;
+        instruction_lookup_entry_low: out std_ulogic_vector(31 downto 0);
+        data_lookup_page: in std_ulogic_vector(19 downto 0);
+        data_lookup_hit: out std_ulogic;
+        data_lookup_entry_low: out std_ulogic_vector(31 downto 0)
     );
 end entity;
 
@@ -36,6 +42,27 @@ architecture rtl of mips_tlb is
     signal read_position: natural range 0 to ENTRY_COUNT - 1;
     signal entry_matches_process: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
     signal entry_matches_probe: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
+    signal entry_matches_instruction: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
+    signal entry_matches_data: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
+
+    function any_set(matches: std_ulogic_vector) return std_ulogic is
+    begin
+        if matches = (matches'range => '0') then
+            return '0';
+        end if;
+        return '1';
+    end function;
+
+    function matching_entry_low(matches: std_ulogic_vector; entries: frames_and_flags_t) return std_ulogic_vector is
+        variable combined: frame_and_flags_t := (others => '0');
+    begin
+        for position in 0 to ENTRY_COUNT - 1 loop
+            if matches(position) = '1' then
+                combined := combined or entries(position);
+            end if;
+        end loop;
+        return combined & x"00";
+    end function;
 
     alias entry_virtual_page_number is entry_high(31 downto 12);
     alias entry_process_id is entry_high(11 downto 6);
@@ -63,9 +90,19 @@ begin
         entry_matches_probe(position) <= '1' when entry_matches_process(position) = '1'
                                                   and virtual_page_numbers(position) = entry_virtual_page_number
                                          else '0';
+        entry_matches_instruction(position) <= '1' when entry_matches_process(position) = '1'
+                                                        and virtual_page_numbers(position) = instruction_lookup_page
+                                               else '0';
+        entry_matches_data(position) <= '1' when entry_matches_process(position) = '1'
+                                                 and virtual_page_numbers(position) = data_lookup_page
+                                        else '0';
     end generate;
 
-    probe_hit <= '1' when entry_matches_probe /= (entry_matches_probe'range => '0') else '0';
+    probe_hit <= any_set(entry_matches_probe);
+    instruction_lookup_hit <= any_set(entry_matches_instruction);
+    instruction_lookup_entry_low <= matching_entry_low(entry_matches_instruction, frames_and_flags);
+    data_lookup_hit <= any_set(entry_matches_data);
+    data_lookup_entry_low <= matching_entry_low(entry_matches_data, frames_and_flags);
 
     process(all)
         variable encoded: unsigned(5 downto 0);

@@ -89,6 +89,9 @@ package mipsy_pkg is
 
   subtype exception_code_t is std_ulogic_vector(4 downto 0);
   constant EXCEPTION_CODE_INTERRUPT            : exception_code_t := "00000";
+  constant EXCEPTION_CODE_TLB_MODIFICATION     : exception_code_t := "00001";
+  constant EXCEPTION_CODE_TLB_LOAD             : exception_code_t := "00010";
+  constant EXCEPTION_CODE_TLB_STORE            : exception_code_t := "00011";
   constant EXCEPTION_CODE_ADDRESS_ERROR_LOAD   : exception_code_t := "00100";
   constant EXCEPTION_CODE_ADDRESS_ERROR_STORE  : exception_code_t := "00101";
   constant EXCEPTION_CODE_SYSCALL              : exception_code_t := "01000";
@@ -111,6 +114,8 @@ package mipsy_pkg is
 
   constant GENERAL_EXCEPTION_VECTOR : std_ulogic_vector(31 downto 0) := x"80000080";
   constant BOOT_EXCEPTION_VECTOR    : std_ulogic_vector(31 downto 0) := x"BFC00180";
+  constant USER_TLB_MISS_VECTOR      : std_ulogic_vector(31 downto 0) := x"80000000";
+  constant BOOT_USER_TLB_MISS_VECTOR : std_ulogic_vector(31 downto 0) := x"BFC00100";
   constant PROCESSOR_ID             : std_ulogic_vector(31 downto 0) := x"00000100";
 
 end package mipsy_pkg;
