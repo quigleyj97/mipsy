@@ -7,7 +7,7 @@ FUSESOC := $(PIPENV) run fusesoc --cores-root .
 BUILD   := build
 BITFILE  = $(firstword $(wildcard $(BUILD)/mipsy_*/ulx3s/*.bit))
 
-.PHONY: setup test stubs bitstream prog clean
+.PHONY: setup test stubs firmware bitstream prog clean
 
 setup:
 	$(PIPENV) install
@@ -18,9 +18,12 @@ test:
 
 stubs: test
 
+firmware:
+	$(PIPENV) run python scripts/build_firmware.py firmware/blink.s firmware/mipsy_firmware_pkg.vhd
+
 # FuseSoC scans --cores-root recursively; FUSESOC_IGNORE keeps it out of the
 # generated cores under build/.
-bitstream:
+bitstream: firmware
 	mkdir -p $(BUILD) && touch $(BUILD)/FUSESOC_IGNORE
 	$(FUSESOC) run --target=ulx3s mipsy
 
@@ -29,4 +32,4 @@ prog:
 	openFPGALoader --board ulx3s $(BITFILE)
 
 clean:
-	rm -rf $(BUILD) tests/stubs/*.pyi
+	rm -rf $(BUILD) tests/stubs/*.pyi firmware/mipsy_firmware_pkg.vhd

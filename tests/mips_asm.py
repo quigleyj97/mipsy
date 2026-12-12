@@ -169,3 +169,20 @@ def assemble(source: str, base: int) -> list[int]:
             instructions.append((pc, *expanded))
             pc += 4
     return [encode(m, operands, at, labels) for at, m, operands in instructions]
+
+
+def firmware_package(words: list[int]) -> str:
+    entries = ",\n".join(f'        {index} => x"{word:08x}"' for index, word in enumerate(words))
+    return f"""library ieee;
+use ieee.std_logic_1164.all;
+
+package mipsy_firmware_pkg is
+
+    type firmware_words_t is array (natural range <>) of std_ulogic_vector(31 downto 0);
+
+    constant FIRMWARE: firmware_words_t(0 to {len(words) - 1}) := (
+{entries}
+    );
+
+end package mipsy_firmware_pkg;
+"""

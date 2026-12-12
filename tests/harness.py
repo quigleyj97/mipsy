@@ -15,11 +15,14 @@ STUB_DIR = ROOT / "tests" / "stubs"
 VHDL_STD = "08"
 
 
-def fileset_sources(*filesets: str) -> list[Path]:
+def fileset_sources(*filesets: str | Path) -> list[Path]:
     """Return the files of the named filesets, so the core stays the only source list."""
     core = yaml.safe_load(CORE_FILE.read_text())
     files: list[Path] = []
     for name in filesets:
+        if isinstance(name, Path):
+            files.append(name)
+            continue
         for entry in core["filesets"][name]["files"]:
             path = entry if isinstance(entry, str) else next(iter(entry))
             files.append(ROOT / path)
@@ -30,7 +33,7 @@ def run_cocotb(
     *,
     toplevel: str,
     test_module: str,
-    filesets: list[str],
+    filesets: list[str | Path],
     parameters: Mapping[str, object] | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> None:

@@ -13,11 +13,18 @@ end entity ulx3s_top;
 
 architecture rtl of ulx3s_top is
   signal rst : std_logic;
+  signal reset_synchronizer : std_ulogic_vector(1 downto 0) := "11";
 begin
   rst        <= not btn(0);
   wifi_gpio0 <= '1';
 
-  u_blinky : entity work.blinky
-    generic map (COUNTER_BITS => 26)  -- 25 MHz / 2**18 ~= 95 Hz on led(0), ~0.75 Hz on led(7)
-    port map (clk => clk_25mhz, rst => rst, led => led);
+  process (clk_25mhz)
+  begin
+    if rising_edge(clk_25mhz) then
+      reset_synchronizer <= reset_synchronizer(0) & rst;
+    end if;
+  end process;
+
+  u_soc : entity work.mips_soc
+    port map (clk => clk_25mhz, reset => reset_synchronizer(1), buttons => btn, leds => led);
 end architecture rtl;

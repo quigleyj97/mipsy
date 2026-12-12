@@ -17,6 +17,16 @@ filesets:
       - rtl/core.vhdl
     file_type: vhdlSource-2008
 
+  firmware:
+    files:
+      - firmware/mipsy_firmware_pkg.vhd
+    file_type: vhdlSource-2008
+
+  soc:
+    files:
+      - rtl/soc.vhdl
+    file_type: vhdlSource-2008
+
   ulx3s_rtl:
     files:
       - targets/ulx3s/ulx3s_top.vhd
@@ -38,7 +48,7 @@ generate:
     generator: ghdl_synth
     parameters:
       core: mipsy.core
-      filesets: [rtl, ulx3s_rtl]
+      filesets: [rtl, firmware, soc, ulx3s_rtl]
       top: ulx3s_top
       arch: ecp5
       std: "08"
