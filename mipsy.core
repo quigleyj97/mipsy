@@ -8,6 +8,8 @@ filesets:
   rtl:
     files:
       - rtl/blinky.vhd
+      - rtl/mipsy_pkg.vhd
+      - rtl/alu.vhdl
     file_type: vhdlSource-2008
 
   ulx3s_rtl:

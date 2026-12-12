@@ -1,5 +1,6 @@
 {
   "include": ["tests", "scripts"],
   "extraPaths": ["tests"],
-  "typeCheckingMode": "standard"
+  "typeCheckingMode": "standard",
+  "reportMissingModuleSource": "none"
 }
