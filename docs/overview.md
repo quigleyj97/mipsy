@@ -4,7 +4,7 @@ The MIPS processor is a multistage pipelined RISC CPU with a large register
 file, used in a variety of applications from scientific computing to 3d
 rendering and video games. It now lives on mainly in embedded and rad-hard
 applications, but remains of academic interest for it's simplicity and
-conceptual similarity to modern superscalar architectures like ARM64.
+conceptual similarity to modern superscalar architectures like ARM64. (Gerry, 2-2)
 
 ## Instruction Pipeline
 
@@ -47,8 +47,8 @@ instruction) is written back to the register file here.
 
 ## Register file
 
-The MIPS R2000, implemented in this project, has 32 32-bit registers. These
-registers are:
+The MIPS R2000 has 32 32-bit registers (MIPS Assembly Language Instruction Set
+Documentation). These registers are:
 
 | Register Index   | Symbolic Name | Description                |
 | --               | --            | --                         |
@@ -97,7 +97,7 @@ registers are:
 
 ### Opcode formats
 
-Opcodes for the MIPS ISA come in 3 different formats:
+Opcodes for the MIPS ISA come in 3 different formats (Gerry, 3-1):
 
  - Immediate mode instructions
  - Jump instructions
@@ -132,6 +132,9 @@ including all the ALU instructions. They are laid out like this:
 | `op`    | `rs`    | `rt`    | `rd`    | `re`   | `func`|
 
 ### Instruction types
+
+The instructions themselves come in 5 different varieties (2-4), using the above
+opcode formats.
 
 #### Load/Store
 
@@ -177,7 +180,7 @@ is on the same die as the CPU.
 
 The system control processor is responsible for memory virtualization and
 exception handling, supported by a translation lookaside buffer and a set of
-control registers.
+control registers. (2-10)
 
 #### Register file
 
@@ -201,7 +204,7 @@ physical address space. The MIPS R2000 supports 4gb of address space, and it is
 divided into 2gb chunks. One is reserved for the kernel, while the other is user
 space. A write-through TLB accelerates reads and writes into main memory for
 mapped addresses, intended for multitasking operating systems to allow each
-process fast access to it's physical memory space.
+process fast access to it's physical memory space. (2-11)
 
 | Address start | Address end   | Segment | Size  | Description                         |
 | `0x0000_0000` | `0x7fff_ffff` | `kuseg` | 2gb   | Userspace addresses                 |
@@ -215,3 +218,23 @@ memory TLB. The only difference between the two is whether they are eligible to
 be cached by data/instruction caches. `kseg2`, on the contrary, is mapped by the
 virtual memory TLB and can point to anywhere in physical memory.
 
+#### Virtual address segment mapping
+
+The 3 most significant bits of the address dictate the segment that the address
+is read from (4-1). If the most significant bit of the virtual address is 0,
+this always maps to `kuseg`. If the 3 MSBs are `0b100`, this always maps to
+`kseg0`. If the 3 MSBs are `0b101`, this always maps to `kseg1`. If the first
+2 MSBs are `0b11`, this maps to `kseg2`. The 20 MSBs together define the
+"virtual page number", while the 12 least significant bits define the aligned
+physical address offset within that page.
+
+#### Translation Lookaside Buffer
+
+The TLB has 64 pages of 4kb each (4-4), and is key to how virtual addresses are
+managed by the kernel. Each entry includes the VPN, as well as a 6-bit process
+ID, a physical page frame number (similar to VPN but for real memory), and 4
+status flags: N (whether the address is cacheable), D ("dirty", but more
+precisely whether the page is writable), V (whether this TLB entry is valid or
+not. If not, accessing it will trigger an exception), and G (whether this TLB
+entry is global to all processes, or requires an exact PID match). In kseg2, G
+lets the kernel access mapped memory without needing to care about the PID.
