@@ -26,6 +26,7 @@ filesets:
 
   soc:
     files:
+      - rtl/uart.vhdl
       - rtl/soc.vhdl
     file_type: vhdlSource-2008
 
