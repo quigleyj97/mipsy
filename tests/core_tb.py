@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import random
 from collections.abc import Callable
@@ -26,7 +27,9 @@ DUMP_BASE = 0x7000
 COP0_DUMP = 0x7080
 HALT_ADDRESS = 0x7FFC
 REFILL_COUNT = 0x7FF0
+BUS_ERROR_REGION = range(0x0800_0000, 0x0C00_0000)
 WIRED_MAPPINGS = {
+    1: (0xFFFF_C000, 0x0800_0700),
     2: (0x0000_2000, 0x0000_2100),
     3: (0x0000_3000, 0x0000_3300),
     4: (0x0000_4000, 0x0000_4700),
@@ -59,6 +62,9 @@ general_exception:
     sw $k1, {EXCEPTION_LOG}($k0)
     mfc0 $k1, $13
     andi $k0, $k1, 0x7c
+    addiu $k1, $k0, -24
+    beq $k1, $0, return_to_caller
+    nop
     beq $k0, $0, resume_interrupted
     addiu $k1, $k0, -8
     beq $k1, $0, check_fetch_error
@@ -70,6 +76,7 @@ check_fetch_error:
     mfc0 $k1, $8
     bne $k0, $k1, resume_after
     nop
+return_to_caller:
     jr $ra
     rfe
 resume_after:
@@ -154,7 +161,7 @@ clear_tlb:
 
 
 def build_memory(program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE) -> Memory:
-    memory = Memory(BIG_ENDIAN)
+    memory = Memory(BIG_ENDIAN, bus_error_region=BUS_ERROR_REGION)
     memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base), RESET_VECTOR))
     memory.load_words(physical_address(code_base), assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base))
     for address, word in data.items():
@@ -183,6 +190,8 @@ async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -
     dut.reset.value = 1
     dut.instruction_data.value = 0
     dut.data_read_data.value = 0
+    dut.instruction_bus_error.value = 0
+    dut.data_bus_error.value = 0
     dut.hardware_interrupts.value = 0
 
     for cycle in range(MAX_CYCLES):
@@ -192,13 +201,15 @@ async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -
         enables = read_or_zero(dut.data_byte_enable) if cycle >= reset_cycles else 0
         write_data = read_or_zero(dut.data_write_data)
         await RisingEdge(dut.clk)
-        if enables:
+        if enables and not memory.bus_error(data_address):
             memory.bus_write(data_address, enables, write_data)
             if data_address & ~3 == HALT_ADDRESS:
                 await ClockCycles(dut.clk, 4)
                 return cycle - reset_cycles
         dut.instruction_data.value = memory.bus_read(instruction_address)
         dut.data_read_data.value = memory.bus_read(data_address)
+        dut.instruction_bus_error.value = int(memory.bus_error(instruction_address))
+        dut.data_bus_error.value = int(memory.bus_error(data_address))
         dut.reset.value = int(cycle + 1 < reset_cycles)
         dut.hardware_interrupts.value = interrupts(cycle - reset_cycles, memory)
     raise AssertionError(f"no halt after {MAX_CYCLES} cycles")
@@ -207,12 +218,14 @@ async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -
 async def check_program(
     dut: DUT, program: str, data: dict[int, int] | None = None, code_base: int = KERNEL_CODE_BASE
 ) -> Memory:
-    data = data or {}
-    reference = build_memory(program, data, code_base)
+    return await compare_with_reference(dut, build_memory(program, data or {}, code_base))
+
+
+async def compare_with_reference(dut: DUT, hardware: Memory) -> Memory:
+    reference = copy.deepcopy(hardware)
     machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS)
     machine.run(MAX_CYCLES)
 
-    hardware = build_memory(program, data, code_base)
     cycles = await run_dut(dut, hardware)
     dut._log.info(f"{machine.retired} instructions, {machine.exceptions_taken} exceptions, {cycles} cycles")
 
@@ -664,7 +677,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         sw $t1, 0x434c($0)
         mtc0 $0, $0
 
-        li $s1, 112
+        li $s1, 224
         li $s4, 63
         li $s5, 8
     sample_random:
@@ -680,6 +693,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         nop
         move $s5, $t1
     not_higher:
+        nop
         bne $s1, $0, sample_random
         nop
         sw $s4, 0x4350($0)
@@ -780,6 +794,344 @@ async def address_translation(dut: DUT) -> None:
     assert dumped_register(memory, 21) == 1 and dumped_register(memory, 22) == 2
 
 
+@cocotb.test()
+async def isolated_cache(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, 0x00410000
+        li $s1, 0x00400000
+        li $s2, 0x89abcdef
+        lui $s3, 0x8000
+        lui $s4, 0x8800
+        sw $s2, 0x4000($0)
+        mtc0 $s0, $12
+        sw $s1, 0x4000($0)
+        sh $s1, 0x4004($0)
+        sb $s1, 0x4009($0)
+        swl $s1, 0x4001($0)
+        swr $s1, 0x4002($0)
+        sw $s1, 0x4000($s3)
+        mfc0 $t0, $12
+        lw $t1, 0x4000($0)
+        addiu $t1, $t1, 1
+        move $t2, $s2
+        lwl $t2, 0x4001($0)
+        move $t3, $s2
+        lwr $t3, 0x4001($0)
+        lb $t4, 0x4000($s3)
+        mfc0 $t5, $12
+        lw $t6, 0($s4)
+        sw $t6, 0($s4)
+        lw $t7, 0x4000($0)
+        mtc0 $s1, $12
+        lw $t8, 0x4000($0)
+        mfc0 $t9, $12
+        li $s0, 0x00430000
+        mtc0 $s0, $12
+        sw $s1, 0x4000($0)
+        mfc0 $s5, $12
+        mtc0 $s1, $12
+        li $s0, 0x00420000
+        mtc0 $s0, $12
+        sw $s2, 0x4010($0)
+        lw $s6, 0x4010($0)
+        mfc0 $s7, $12
+        mtc0 $s1, $12
+    """)
+    assert exception_log(memory) == []
+    assert memory.read(0x4000, 4) == memory.read(0x4010, 4) == 0x89AB_CDEF
+    assert dumped_register(memory, 8) == 0x0041_0000
+    assert dumped_register(memory, 9) == 1
+    assert dumped_register(memory, 13) == 0x0049_0000
+    assert dumped_register(memory, 24) == 0x89AB_CDEF
+    assert dumped_register(memory, 25) == 0x0040_0000
+    assert dumped_register(memory, 21) == 0x0043_0000
+    assert dumped_register(memory, 22) == 0x89AB_CDEF
+    assert dumped_register(memory, 23) == 0x0042_0000
+
+
+@cocotb.test()
+async def isolated_accesses_still_check_addresses(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, 0x00410000
+        li $s1, 0x00400000
+        mtc0 $s0, $12
+        lw $t0, 0x4001($0)
+        mfc0 $t1, $13
+        mfc0 $t2, $12
+        sw $t0, 0x3000($0)
+        mfc0 $t3, $13
+        mtc0 $s1, $12
+    """)
+    assert dumped_register(memory, 9) == 4 << 2
+    assert dumped_register(memory, 10) == 0x0049_0000
+    assert dumped_register(memory, 11) == 1 << 2
+
+
+@cocotb.test()
+async def status_diagnostic_bits(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, 0x0ffe0000
+        li $s1, 0x00400000
+        mtc0 $s0, $12
+        mfc0 $s2, $12
+        mtc0 $s1, $12
+        mfc0 $s3, $12
+    """)
+    assert dumped_register(memory, 18) == 0x004E_0000
+    assert dumped_register(memory, 19) == 0x0040_0000
+
+
+@cocotb.test()
+async def data_bus_errors(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        lui $s0, 0x8800
+        li $s1, 0x1234
+        li $s2, 0x7fffffff
+        lw $t9, 1($0)
+        li $t0, 0x55
+        lw $t0, 0($s0)
+        addiu $t1, $t0, 1
+        lw $t2, 4($s0)
+        sw $s1, 0x4000($0)
+        sw $s1, 8($s0)
+        sw $s1, 0x4004($0)
+        lb $t3, 0($s0)
+        mult $s1, $s1
+        sb $s1, 3($s0)
+        mtc0 $s1, $14
+        lw $t4, 0($s0)
+        add $t5, $s2, $s2
+        lw $t4, 0($s0)
+        lw $t5, 4($s0)
+        lw $t4, 0($s0)
+        bne $t4, $0, not_taken
+        addiu $t6, $t6, 1
+    not_taken:
+        beq $0, $0, taken
+        lw $t7, 0($s0)
+        addiu $t7, $t7, 100
+    taken:
+        bne $0, $0, taken
+        sw $t7, 0($s0)
+        addiu $t8, $t8, 1
+        lw $s3, -0x4000($0)
+        sw $s3, -0x3ffc($0)
+    """)
+    log = exception_log(memory)
+    codes = [entry["cause"] >> 2 & 31 for entry in log]
+    assert codes == [4, 7, 7, 7, 7, 7, 7, 12, 7, 7, 7, 7, 7, 7, 7], codes
+    assert {entry["bad_virtual_address"] for entry in log} == {1}
+    assert [entry["cause"] >> 31 for entry in log] == [0] * 11 + [1, 1, 0, 0]
+    assert dumped_register(memory, 8) == 0x55 and dumped_register(memory, 9) == 0x56
+    assert memory.read(0x4000, 4) == memory.read(0x4004, 4) == 0x1234
+
+
+@cocotb.test()
+async def data_bus_error_cancels_branch_target(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        lui $s0, 0x8800
+        li $s1, 3
+        li $s2, 5
+        mult $s1, $s2
+        mflo $t0
+        beq $0, $0, target
+        lw $t1, 0($s0)
+        b done
+        nop
+    target:
+        mult $s2, $s2
+    done:
+        mflo $t2
+    """)
+    log = exception_log(memory)
+    assert [entry["cause"] for entry in log] == [0x8000_0000 | 7 << 2]
+    assert dumped_register(memory, 10) == 15
+
+
+@cocotb.test()
+async def instruction_bus_errors(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        lw $t9, 1($0)
+        lui $s0, 0x8800
+        jalr $s0
+        addiu $s1, $s1, 1
+        li $s0, 0xffffc010
+        jalr $s0
+        addiu $s1, $s1, 1
+        lui $s0, 0x8c00
+        addiu $s0, $s0, -4
+        jalr $s0
+        addiu $s1, $s1, 1
+    """)
+    log = exception_log(memory)
+    assert [entry["cause"] >> 2 & 31 for entry in log] == [4, 6, 6, 6]
+    assert [entry["exception_program_counter"] for entry in log][1:] == [0x8800_0000, 0xFFFF_C010, 0x8BFF_FFFC]
+    assert {entry["bad_virtual_address"] for entry in log} == {1}
+    assert dumped_register(memory, 17) == 3
+
+
+@cocotb.test()
+async def data_bus_error_before_interrupt(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 0x00400101
+        mtc0 $t0, $12
+        lui $s0, 0x8800
+        li $t1, 0x100
+        lw $t2, 0($s0)
+        mtc0 $t1, $13
+        addiu $s1, $0, 2
+    """)
+    log = exception_log(memory)
+    assert [entry["cause"] >> 2 & 31 for entry in log] == [7, 0]
+    assert dumped_register(memory, 17) == 2
+
+
+TLB_SHUTDOWN_HALT = f"sw $0, {HALT_ADDRESS}($s7)\nhalt: b halt\nnop"
+
+
+def tlb_shutdown_memory(program: str, first_index: int = 9, second_index: int = 54) -> Memory:
+    log_exception = """
+        mfc0 $k0, $13
+        sw $k0, 0($s6)
+        mfc0 $k0, $14
+        sw $k0, 4($s6)
+        mfc0 $k0, $8
+        sw $k0, 8($s6)
+        mfc0 $k0, $12
+        sw $k0, 12($s6)
+        addiu $s6, $s6, 20
+        jr $ra
+        rfe
+    """
+    source = f"""
+        j boot
+        nop
+        .org {RESET_VECTOR + 0x100}
+        sw $s7, 16($s6)
+        {log_exception}
+        .org {RESET_VECTOR + 0x180}
+        {log_exception}
+    boot:
+        lui $s7, 0x8000
+        ori $s6, $s7, {EXCEPTION_LOG}
+        move $t3, $0
+        li $t1, 64
+        lui $t2, 0xc000
+    clear_tlb:
+        sll $t0, $t3, 8
+        mtc0 $t0, $0
+        sll $t0, $t3, 12
+        addu $t0, $t0, $t2
+        mtc0 $t0, $10
+        mtc0 $0, $2
+        tlbwi
+        addiu $t3, $t3, 1
+        bne $t3, $t1, clear_tlb
+        nop
+        li $t0, 0x4700
+        mtc0 $t0, $2
+        li $t0, 0x4000
+        mtc0 $t0, $10
+        li $t0, {first_index << 8}
+        mtc0 $t0, $0
+        tlbwi
+        li $t0, {second_index << 8}
+        mtc0 $t0, $0
+        tlbwi
+        li $t0, 0x5000
+        mtc0 $t0, $10
+        li $t0, 0x100
+        mtc0 $t0, $0
+        tlbwi
+        mtc0 $0, $10
+        mfc0 $s0, $12
+        {program}
+        {TLB_SHUTDOWN_HALT}
+    """
+    memory = Memory(BIG_ENDIAN, bus_error_region=BUS_ERROR_REGION)
+    memory.load_words(physical_address(RESET_VECTOR), assemble(source, RESET_VECTOR))
+    memory.write(0x4000, 4, 0x1234_5678)
+    return memory
+
+
+def tlb_shutdown_log(memory: Memory, count: int) -> list[list[int]]:
+    return [[memory.read(EXCEPTION_LOG + 20 * entry + 4 * offset, 4) for offset in range(5)] for entry in range(count)]
+
+
+@cocotb.test()
+async def data_access_shuts_down_tlb(dut: DUT) -> None:
+    program = """
+        sw $s0, 0x4900($s7)
+        lw $t1, 0x5000($0)
+        sw $t1, 0x4904($s7)
+        la $ra, after_access
+        {access}
+        nop
+    after_access:
+        mfc0 $s1, $12
+        sw $s1, 0x4908($s7)
+        la $ra, after_second
+        lw $t2, 0x5000($0)
+        nop
+    after_second:
+        lui $t3, 0x0040
+        mtc0 $t3, $12
+        mfc0 $s2, $12
+        sw $s2, 0x490c($s7)
+        li $t0, 0x5000
+        mtc0 $t0, $10
+        tlbp
+        mfc0 $t4, $0
+        sw $t4, 0x4910($s7)
+        sw $t1, 0x4914($s7)
+    """
+    for access, code in (("lw $t1, 0x4010($0)", 2), ("sw $t1, 0x4010($0)", 3)):
+        memory = await compare_with_reference(dut, tlb_shutdown_memory(program.format(access=access)))
+        first, second = tlb_shutdown_log(memory, 2)
+        assert first[0] == code << 2 and first[2:] == [0x4010, 0x0060_0000, 0x8000_0000], [hex(word) for word in first]
+        assert second[0] == 2 << 2 and second[2:] == [0x5000, 0x0060_0000, 0x8000_0000], [hex(word) for word in second]
+        stored = [memory.read(0x4900 + 4 * offset, 4) for offset in range(6)]
+        assert stored == [0x0040_0000, 0x1234_5678, 0x0060_0000, 0x0060_0000, 0x8000_0100, 0x1234_5678], [
+            hex(word) for word in stored
+        ]
+        assert memory.read(0x4010, 4) == 0
+
+
+@cocotb.test()
+async def fetch_shuts_down_tlb(dut: DUT) -> None:
+    memory = await compare_with_reference(dut, tlb_shutdown_memory("""
+        li $t0, 0x4000
+        jalr $t0
+        nop
+        mfc0 $s1, $12
+        sw $s1, 0x4900($s7)
+        li $t0, 0x5000
+        jalr $t0
+        nop
+    """))
+    for entry, address in zip(tlb_shutdown_log(memory, 2), (0x4000, 0x5000), strict=True):
+        assert entry == [2 << 2, address, address, 0x0060_0000, 0x8000_0000], [hex(word) for word in entry]
+    assert memory.read(0x4900, 4) == 0x0060_0000
+
+
+@cocotb.test()
+async def probe_shuts_down_tlb(dut: DUT) -> None:
+    for first_index, second_index in [(8, 9), (8, 10), (8, 12), (8, 24), (16, 48), (0, 8), (62, 63), (9, 54)]:
+        memory = await compare_with_reference(dut, tlb_shutdown_memory("""
+            li $t0, 0x4000
+            mtc0 $t0, $10
+            mfc0 $s1, $12
+            sw $s1, 0x4900($s7)
+            tlbp
+            mfc0 $s1, $12
+            sw $s1, 0x4904($s7)
+            mfc0 $s2, $0
+            sw $s2, 0x4908($s7)
+        """, first_index, second_index))
+        stored = [memory.read(0x4900 + 4 * offset, 4) for offset in range(3)]
+        assert stored == [0x0040_0000, 0x0060_0000, 0x8000_0100], [hex(word) for word in stored]
+
+
 PROGRAM_REGISTERS = [register for register in range(1, 32) if register not in (26, 27)]
 
 
@@ -811,7 +1163,12 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
         return f"{mnemonic} {random_register()}, {DATA_BASE + randomizer.randrange(0, 0x400, size)}($0)"
 
     def exceptional() -> str:
-        kind = randomizer.randrange(9)
+        kind = randomizer.randrange(11)
+        if kind == 9:
+            mnemonic = randomizer.choice(["lw", "lh", "lbu", "lwl", "lwr", "sw", "sh", "sb", "swl", "swr"])
+            return f"{mnemonic} {random_register()}, {-0x4000 + randomizer.randrange(0, 0x400, 4)}($0)"
+        if kind == 10:
+            return isolated_accesses()
         if kind == 0:
             return f"{randomizer.choice(['add', 'sub'])} {random_register()}, {random_register()}, {random_register()}"
         if kind == 1:
@@ -833,6 +1190,21 @@ def random_program(randomizer: random.Random, length: int) -> tuple[str, dict[in
             page = randomizer.choice([0x1000, 0x2000, 0x3000, -0x8000])
             return f"{mnemonic} {random_register()}, {page + randomizer.randrange(0, 0x400, size)}($0)"
         return f"add {random_register()}, $0, {random_register()}"
+
+    def isolated_accesses() -> str:
+        status_register = random_register()
+        accesses = [
+            f"{randomizer.choice(['lw', 'lb', 'lwl', 'lwr', 'sw', 'sb', 'swl', 'swr'])} {random_register()}, "
+            f"{randomizer.choice([DATA_BASE, -0x4000]) + randomizer.randrange(0, 0x400, 4)}($0)"
+            for _ in range(randomizer.randrange(1, 5))
+        ]
+        return "\n".join([
+            f"li {status_register}, {0x0041_0000 | randomizer.randrange(16) << 16}",
+            f"mtc0 {status_register}, $12",
+            *accesses,
+            f"li {status_register}, {0x0040_0000}",
+            f"mtc0 {status_register}, $12",
+        ])
 
     lines = [f"li ${register}, {randomizer.getrandbits(32)}" for register in PROGRAM_REGISTERS]
     label = 0

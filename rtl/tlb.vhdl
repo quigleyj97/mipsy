@@ -5,6 +5,7 @@ use ieee.numeric_std.all;
 entity mips_tlb is
     port(
         clk: in std_ulogic;
+        tlb_shutdown: in std_ulogic;
         tlb_write_enable: in std_ulogic;
         tlb_write_index: in std_ulogic_vector(5 downto 0);
         entry_high: in std_ulogic_vector(31 downto 0);
@@ -13,18 +14,22 @@ entity mips_tlb is
         tlb_read_entry_high: out std_ulogic_vector(31 downto 0);
         tlb_read_entry_low: out std_ulogic_vector(31 downto 0);
         probe_hit: out std_ulogic;
+        probe_multiple_match: out std_ulogic;
         probe_index: out std_ulogic_vector(5 downto 0);
         instruction_lookup_page: in std_ulogic_vector(19 downto 0);
         instruction_lookup_hit: out std_ulogic;
+        instruction_lookup_multiple_match: out std_ulogic;
         instruction_lookup_entry_low: out std_ulogic_vector(31 downto 0);
         data_lookup_page: in std_ulogic_vector(19 downto 0);
         data_lookup_hit: out std_ulogic;
+        data_lookup_multiple_match: out std_ulogic;
         data_lookup_entry_low: out std_ulogic_vector(31 downto 0)
     );
 end entity;
 
 architecture rtl of mips_tlb is
-    constant ENTRY_COUNT: positive := 64;
+    constant INDEX_BITS: positive := 6;
+    constant ENTRY_COUNT: positive := 2 ** INDEX_BITS;
     constant GLOBAL_FLAG: natural := 0;
 
     subtype page_number_t is std_ulogic_vector(19 downto 0);
@@ -51,6 +56,27 @@ architecture rtl of mips_tlb is
             return '0';
         end if;
         return '1';
+    end function;
+
+    function positions_with_index_bit(index_bit: natural) return std_ulogic_vector is
+        variable positions: std_ulogic_vector(ENTRY_COUNT - 1 downto 0) := (others => '0');
+    begin
+        for position in 0 to ENTRY_COUNT - 1 loop
+            if (position / 2 ** index_bit) mod 2 = 1 then
+                positions(position) := '1';
+            end if;
+        end loop;
+        return positions;
+    end function;
+
+    function multiple_set(matches: std_ulogic_vector(ENTRY_COUNT - 1 downto 0)) return std_ulogic is
+        variable multiple: std_ulogic := '0';
+    begin
+        for index_bit in 0 to INDEX_BITS - 1 loop
+            multiple := multiple or (any_set(matches and positions_with_index_bit(index_bit))
+                                     and any_set(matches and not positions_with_index_bit(index_bit)));
+        end loop;
+        return multiple;
     end function;
 
     function matching_entry_low(matches: std_ulogic_vector; entries: frames_and_flags_t) return std_ulogic_vector is
@@ -98,10 +124,14 @@ begin
                                         else '0';
     end generate;
 
-    probe_hit <= any_set(entry_matches_probe);
-    instruction_lookup_hit <= any_set(entry_matches_instruction);
+    probe_multiple_match <= multiple_set(entry_matches_probe);
+    probe_hit <= any_set(entry_matches_probe) and not probe_multiple_match and not tlb_shutdown;
+    instruction_lookup_multiple_match <= multiple_set(entry_matches_instruction);
+    instruction_lookup_hit <= any_set(entry_matches_instruction) and not instruction_lookup_multiple_match
+                              and not tlb_shutdown;
     instruction_lookup_entry_low <= matching_entry_low(entry_matches_instruction, frames_and_flags);
-    data_lookup_hit <= any_set(entry_matches_data);
+    data_lookup_multiple_match <= multiple_set(entry_matches_data);
+    data_lookup_hit <= any_set(entry_matches_data) and not data_lookup_multiple_match and not tlb_shutdown;
     data_lookup_entry_low <= matching_entry_low(entry_matches_data, frames_and_flags);
 
     process(all)

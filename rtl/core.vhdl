@@ -14,11 +14,13 @@ entity mips_core is
         reset: in std_ulogic;
         instruction_address: out std_ulogic_vector(31 downto 0);
         instruction_data: in std_ulogic_vector(31 downto 0);
+        instruction_bus_error: in std_ulogic;
         data_address: out std_ulogic_vector(31 downto 0);
         data_read_enable: out std_ulogic;
         data_byte_enable: out std_ulogic_vector(3 downto 0);
         data_write_data: out std_ulogic_vector(31 downto 0);
         data_read_data: in std_ulogic_vector(31 downto 0);
+        data_bus_error: in std_ulogic;
         hardware_interrupts: in std_ulogic_vector(5 downto 0)
     );
 end entity;
@@ -48,6 +50,8 @@ architecture rtl of mips_core is
         in_delay_slot: std_ulogic;
         fetch_tlb_exception: std_ulogic;
         fetch_tlb_refill: std_ulogic;
+        fetch_tlb_multiple_match: std_ulogic;
+        fetch_bus_error: std_ulogic;
         trap_on_overflow: std_ulogic;
         exception_kind: exception_kind_t;
         cop0_operation: cop0_operation_t;
@@ -76,6 +80,8 @@ architecture rtl of mips_core is
         in_delay_slot => '0',
         fetch_tlb_exception => '0',
         fetch_tlb_refill => '0',
+        fetch_tlb_multiple_match => '0',
+        fetch_bus_error => '0',
         trap_on_overflow => '0',
         exception_kind => EXCEPTION_NONE,
         cop0_operation => COP0_NONE,
@@ -85,6 +91,9 @@ architecture rtl of mips_core is
 
     type memory_stage_t is record
         valid: std_ulogic;
+        pc: word_t;
+        in_delay_slot: std_ulogic;
+        cache_isolated: std_ulogic;
         write_register: register_address_t;
         execute_result: word_t;
         rt_value: word_t;
@@ -93,6 +102,9 @@ architecture rtl of mips_core is
 
     constant MEMORY_BUBBLE: memory_stage_t := (
         valid => '0',
+        pc => (others => '0'),
+        in_delay_slot => '0',
+        cache_isolated => '0',
         write_register => (others => '0'),
         execute_result => (others => '0'),
         rt_value => (others => '0'),
@@ -117,10 +129,13 @@ architecture rtl of mips_core is
     signal fetch_physical_address: word_t;
     signal next_fetch_tlb_exception: std_ulogic;
     signal next_fetch_tlb_refill: std_ulogic;
+    signal next_fetch_tlb_multiple_match: std_ulogic;
     signal fetch_tlb_exception: std_ulogic;
     signal fetch_tlb_refill: std_ulogic;
+    signal fetch_tlb_multiple_match: std_ulogic;
     signal instruction_lookup_page: std_ulogic_vector(19 downto 0);
     signal instruction_lookup_hit: std_ulogic;
+    signal instruction_lookup_multiple_match: std_ulogic;
     signal instruction_lookup_entry_low: word_t;
 
     signal id_valid: std_ulogic;
@@ -129,6 +144,8 @@ architecture rtl of mips_core is
     signal id_in_delay_slot: std_ulogic;
     signal id_fetch_tlb_exception: std_ulogic;
     signal id_fetch_tlb_refill: std_ulogic;
+    signal id_fetch_tlb_multiple_match: std_ulogic;
+    signal id_fetch_bus_error: std_ulogic;
 
     alias id_rs is id_instruction(25 downto 21);
     alias id_rt is id_instruction(20 downto 16);
@@ -190,7 +207,11 @@ architecture rtl of mips_core is
     signal ex_exception_coprocessor: std_ulogic_vector(1 downto 0);
     signal ex_bad_virtual_address_valid: std_ulogic;
     signal ex_bad_virtual_address: word_t;
+    signal ex_exception_instruction_address: word_t;
+    signal ex_exception_in_delay_slot: std_ulogic;
     signal ex_exception_program_counter: word_t;
+    signal ex_exception_tlb_multiple_match: std_ulogic;
+    signal ex_isolated_load: std_ulogic;
     signal ex_commits: std_ulogic;
     signal ex_exception_taken: std_ulogic;
     signal ex_exception_refill: boolean;
@@ -200,11 +221,14 @@ architecture rtl of mips_core is
     signal ex_data_tlb_modification: boolean;
     signal data_lookup_page: std_ulogic_vector(19 downto 0);
     signal data_lookup_hit: std_ulogic;
+    signal data_lookup_multiple_match: std_ulogic;
     signal data_lookup_entry_low: word_t;
     signal exception_vector: word_t;
 
     signal cop0_read_data: word_t;
     signal interrupt_requested: std_ulogic;
+    signal cache_isolated: std_ulogic;
+    signal tlb_shutdown: std_ulogic;
     signal kernel_mode: std_ulogic;
     signal cop0_usable: std_ulogic;
     signal boot_exception_vectors: std_ulogic;
@@ -216,10 +240,13 @@ architecture rtl of mips_core is
     signal tlb_read_entry_high: word_t;
     signal tlb_read_entry_low: word_t;
     signal probe_hit: std_ulogic;
+    signal probe_multiple_match: std_ulogic;
     signal probe_index: std_ulogic_vector(5 downto 0);
 
     signal mem: memory_stage_t;
     signal mem_is_load: boolean;
+    signal mem_bus_error: boolean;
+    signal mem_read_data: word_t;
     signal mem_load_result: word_t;
     signal mem_result: word_t;
 
@@ -288,6 +315,7 @@ begin
                                          and (instruction_lookup_hit = '0' or instruction_lookup_entry_low(9) = '0')
                                 else '0';
     next_fetch_tlb_refill <= '1' when instruction_lookup_hit = '0' and fetch_address(31) = '0' else '0';
+    next_fetch_tlb_multiple_match <= instruction_lookup_multiple_match;
 
     process(clk)
     begin
@@ -295,6 +323,7 @@ begin
             pc <= pc_next;
             fetch_tlb_exception <= next_fetch_tlb_exception;
             fetch_tlb_refill <= next_fetch_tlb_refill;
+            fetch_tlb_multiple_match <= next_fetch_tlb_multiple_match;
             if reset = '1' then
                 id_pc <= (others => '0');
                 id_instruction <= (others => '0');
@@ -307,11 +336,15 @@ begin
                 id_in_delay_slot <= '0';
                 id_fetch_tlb_exception <= '0';
                 id_fetch_tlb_refill <= '0';
+                id_fetch_tlb_multiple_match <= '0';
+                id_fetch_bus_error <= '0';
             elsif not id_stall then
                 id_valid <= '1';
                 id_in_delay_slot <= id_valid and id_is_control_transfer;
                 id_fetch_tlb_exception <= fetch_tlb_exception;
                 id_fetch_tlb_refill <= fetch_tlb_refill;
+                id_fetch_tlb_multiple_match <= fetch_tlb_multiple_match;
+                id_fetch_bus_error <= instruction_bus_error;
             end if;
         end if;
     end process;
@@ -413,6 +446,8 @@ begin
                     in_delay_slot => id_in_delay_slot,
                     fetch_tlb_exception => id_fetch_tlb_exception,
                     fetch_tlb_refill => id_fetch_tlb_refill,
+                    fetch_tlb_multiple_match => id_fetch_tlb_multiple_match,
+                    fetch_bus_error => id_fetch_bus_error,
                     trap_on_overflow => id_trap_on_overflow,
                     exception_kind => id_exception_kind,
                     cop0_operation => id_cop0_operation,
@@ -491,9 +526,17 @@ begin
         ex_early_exception <= ex.valid = '1';
         ex_exception_coprocessor <= "00";
         ex_exception_refill <= false;
+        ex_exception_instruction_address <= ex.pc;
+        ex_exception_in_delay_slot <= ex.in_delay_slot;
+        ex_exception_tlb_multiple_match <= '0';
         ex_bad_virtual_address_valid <= '0';
         ex_bad_virtual_address <= ex_alu_result;
-        if interrupt_requested = '1' then
+        if mem_bus_error then
+            ex_exception <= true;
+            ex_exception_code <= EXCEPTION_CODE_DATA_BUS_ERROR;
+            ex_exception_instruction_address <= mem.pc;
+            ex_exception_in_delay_slot <= mem.in_delay_slot;
+        elsif interrupt_requested = '1' then
             ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
         elsif ex_fetch_address_error then
             ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
@@ -502,8 +545,11 @@ begin
         elsif ex.fetch_tlb_exception = '1' then
             ex_exception_code <= EXCEPTION_CODE_TLB_LOAD;
             ex_exception_refill <= ex.fetch_tlb_refill = '1';
+            ex_exception_tlb_multiple_match <= ex.fetch_tlb_multiple_match;
             ex_bad_virtual_address_valid <= '1';
             ex_bad_virtual_address <= ex.pc;
+        elsif ex.fetch_bus_error = '1' then
+            ex_exception_code <= EXCEPTION_CODE_INSTRUCTION_BUS_ERROR;
         elsif ex.exception_kind = EXCEPTION_SYSCALL then
             ex_exception_code <= EXCEPTION_CODE_SYSCALL;
         elsif ex.exception_kind = EXCEPTION_BREAK then
@@ -528,6 +574,7 @@ begin
             ex_bad_virtual_address_valid <= '1';
         elsif ex_data_tlb_exception then
             ex_early_exception <= false;
+            ex_exception_tlb_multiple_match <= data_lookup_multiple_match;
             if data_lookup_hit = '0' then
                 ex_exception_refill <= ex_alu_result(31) = '0';
             end if;
@@ -549,7 +596,9 @@ begin
     ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';
     ex_early_commits <= '1' when ex.valid = '1' and not ex_early_exception else '0';
     ex_exception_taken <= '1' when ex_exception else '0';
-    ex_exception_program_counter <= std_ulogic_vector(unsigned(ex.pc) - 4) when ex.in_delay_slot = '1' else ex.pc;
+    ex_exception_program_counter <= std_ulogic_vector(unsigned(ex_exception_instruction_address) - 4)
+                                        when ex_exception_in_delay_slot = '1' else
+                                    ex_exception_instruction_address;
     exception_vector <= BOOT_USER_TLB_MISS_VECTOR when ex_exception_refill and boot_exception_vectors = '1' else
                         USER_TLB_MISS_VECTOR when ex_exception_refill else
                         BOOT_EXCEPTION_VECTOR when boot_exception_vectors = '1' else
@@ -566,13 +615,17 @@ begin
             read_data => cop0_read_data,
             exception_taken => ex_exception_taken,
             exception_code => ex_exception_code,
-            exception_in_delay_slot => ex.in_delay_slot,
+            exception_in_delay_slot => ex_exception_in_delay_slot,
             exception_coprocessor => ex_exception_coprocessor,
             exception_program_counter => ex_exception_program_counter,
+            exception_tlb_multiple_match => ex_exception_tlb_multiple_match,
             bad_virtual_address_valid => ex_bad_virtual_address_valid,
             bad_virtual_address => ex_bad_virtual_address,
             hardware_interrupts => hardware_interrupts,
             interrupt_requested => interrupt_requested,
+            isolated_load => ex_isolated_load,
+            cache_isolated => cache_isolated,
+            tlb_shutdown => tlb_shutdown,
             kernel_mode => kernel_mode,
             cop0_usable => cop0_usable,
             boot_exception_vectors => boot_exception_vectors,
@@ -584,12 +637,14 @@ begin
             tlb_read_entry_high => tlb_read_entry_high,
             tlb_read_entry_low => tlb_read_entry_low,
             probe_hit => probe_hit,
+            probe_multiple_match => probe_multiple_match,
             probe_index => probe_index
         );
 
     u_tlb: entity work.mips_tlb
         port map(
             clk => clk,
+            tlb_shutdown => tlb_shutdown,
             tlb_write_enable => tlb_write_enable,
             tlb_write_index => tlb_write_index,
             entry_high => entry_high,
@@ -598,12 +653,15 @@ begin
             tlb_read_entry_high => tlb_read_entry_high,
             tlb_read_entry_low => tlb_read_entry_low,
             probe_hit => probe_hit,
+            probe_multiple_match => probe_multiple_match,
             probe_index => probe_index,
             instruction_lookup_page => instruction_lookup_page,
             instruction_lookup_hit => instruction_lookup_hit,
+            instruction_lookup_multiple_match => instruction_lookup_multiple_match,
             instruction_lookup_entry_low => instruction_lookup_entry_low,
             data_lookup_page => data_lookup_page,
             data_lookup_hit => data_lookup_hit,
+            data_lookup_multiple_match => data_lookup_multiple_match,
             data_lookup_entry_low => data_lookup_entry_low
         );
 
@@ -617,8 +675,9 @@ begin
         ex_alu_result when others;
 
     data_address <= translated_address(ex_alu_result, data_lookup_entry_low);
-    data_read_enable <= '1' when ex_commits = '1' and is_load(ex.memory_operation) else '0';
-    data_byte_enable <= ex_byte_enable when ex_commits = '1' else "0000";
+    data_read_enable <= '1' when ex_commits = '1' and cache_isolated = '0' and is_load(ex.memory_operation) else '0';
+    data_byte_enable <= ex_byte_enable when ex_commits = '1' and cache_isolated = '0' else "0000";
+    ex_isolated_load <= '1' when ex_commits = '1' and cache_isolated = '1' and is_load(ex.memory_operation) else '0';
 
     process(clk)
     begin
@@ -628,6 +687,9 @@ begin
             else
                 mem <= (
                     valid => '1',
+                    pc => ex.pc,
+                    in_delay_slot => ex.in_delay_slot,
+                    cache_isolated => cache_isolated,
                     write_register => ex.write_register,
                     execute_result => ex_execute_result,
                     rt_value => ex_rt_value,
@@ -641,13 +703,17 @@ begin
         end if;
     end process;
 
+    mem_bus_error <= mem.valid = '1' and mem.memory_operation /= MEMORY_NONE and mem.cache_isolated = '0'
+                     and data_bus_error = '1';
+    mem_read_data <= (others => '0') when mem.cache_isolated = '1' else data_read_data;
+
     u_load: entity work.mips_load_store
         generic map(BIG_ENDIAN => BIG_ENDIAN)
         port map(
             memory_operation => mem.memory_operation,
             byte_offset => mem.execute_result(1 downto 0),
             register_value => mem.rt_value,
-            bus_read_data => data_read_data,
+            bus_read_data => mem_read_data,
             bus_byte_enable => open,
             bus_write_data => open,
             load_result => mem_load_result,
@@ -660,7 +726,7 @@ begin
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or mem.valid = '0' then
+            if reset = '1' or mem.valid = '0' or mem_bus_error then
                 wb <= WRITEBACK_BUBBLE;
             else
                 wb <= (valid => '1', write_register => mem.write_register, write_data => mem_result);

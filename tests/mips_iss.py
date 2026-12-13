@@ -11,6 +11,8 @@ EXCEPTION_CODE_TLB_LOAD = 2
 EXCEPTION_CODE_TLB_STORE = 3
 EXCEPTION_CODE_ADDRESS_ERROR_LOAD = 4
 EXCEPTION_CODE_ADDRESS_ERROR_STORE = 5
+EXCEPTION_CODE_INSTRUCTION_BUS_ERROR = 6
+EXCEPTION_CODE_DATA_BUS_ERROR = 7
 EXCEPTION_CODE_SYSCALL = 8
 EXCEPTION_CODE_BREAKPOINT = 9
 EXCEPTION_CODE_RESERVED_INSTRUCTION = 10
@@ -28,7 +30,10 @@ COP0_CAUSE = 13
 COP0_EXCEPTION_PROGRAM_COUNTER = 14
 COP0_PROCESSOR_ID = 15
 
-STATUS_WRITABLE_BITS = 0xF040_FF3F
+STATUS_WRITABLE_BITS = 0xF04F_FF3F
+STATUS_CACHE_ISOLATED = 1 << 16
+STATUS_CACHE_MISS = 1 << 19
+STATUS_TLB_SHUTDOWN = 1 << 21
 STATUS_AT_RESET = 0x0040_0000
 GENERAL_EXCEPTION_VECTOR = 0x8000_0080
 BOOT_EXCEPTION_VECTOR = 0xBFC0_0180
@@ -91,6 +96,10 @@ def multiply_divide(mnemonic: str, rs_value: int, rt_value: int) -> tuple[int, i
 class Memory:
     big_endian: bool
     bytes_: dict[int, int] = field(default_factory=dict)
+    bus_error_region: range = range(0)
+
+    def bus_error(self, address: int) -> bool:
+        return address in self.bus_error_region
 
     def lane_of(self, offset: int) -> int:
         return 3 - offset if self.big_endian else offset
@@ -198,7 +207,10 @@ class Machine:
                 raise Trap(EXCEPTION_CODE_INTERRUPT)
             if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
                 raise Trap(EXCEPTION_CODE_ADDRESS_ERROR_LOAD, bad_address=self.pc)
-            word = self.memory.read(self.translate(self.pc, store=False), 4)
+            physical_address = self.translate(self.pc, store=False)
+            if self.memory.bus_error(physical_address):
+                raise Trap(EXCEPTION_CODE_INSTRUCTION_BUS_ERROR)
+            word = self.memory.read(physical_address, 4)
             target = self.next_pc + 4
             jump = self.execute(word)
         except Trap as trap:
@@ -244,7 +256,7 @@ class Machine:
 
     def write_cop0(self, register: int, value: int) -> None:
         if register == COP0_STATUS:
-            self.status = value & STATUS_WRITABLE_BITS
+            self.status = value & STATUS_WRITABLE_BITS | self.status & STATUS_TLB_SHUTDOWN
         elif register == COP0_CAUSE:
             self.software_interrupts = value >> 8 & 3
         elif register == COP0_EXCEPTION_PROGRAM_COUNTER:
@@ -259,6 +271,8 @@ class Machine:
             self.entry_high = value & ENTRY_HIGH_WRITABLE_BITS
 
     def matching_entry(self, page: int) -> int | None:
+        if self.status & STATUS_TLB_SHUTDOWN:
+            return None
         process_id = self.entry_high >> 6 & 63
         matches = [
             position
@@ -266,7 +280,8 @@ class Machine:
             if high >> 12 == page and (low >> 8 & 1 or high >> 6 & 63 == process_id)
         ]
         if len(matches) > 1:
-            raise RuntimeError(f"TLB entries {matches} all match page {page:#07x}")
+            self.status |= STATUS_TLB_SHUTDOWN
+            return None
         return matches[0] if matches else None
 
     def probe(self) -> int | None:
@@ -290,6 +305,18 @@ class Machine:
         if address % size or (self.user_mode and address & 0x8000_0000):
             code = EXCEPTION_CODE_ADDRESS_ERROR_STORE if store else EXCEPTION_CODE_ADDRESS_ERROR_LOAD
             raise Trap(code, bad_address=address)
+
+    @property
+    def cache_isolated(self) -> bool:
+        return bool(self.status & STATUS_CACHE_ISOLATED)
+
+    def load(self, physical_address: int, size: int) -> int:
+        if self.cache_isolated:
+            self.status |= STATUS_CACHE_MISS
+            return 0
+        if self.memory.bus_error(physical_address):
+            raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
+        return self.memory.read(physical_address, size)
 
     def cop0_instruction(self, word: int) -> None:
         rs = (word >> 21) & 31
@@ -324,7 +351,7 @@ class Machine:
     def unaligned(self, opcode: int, address: int, rt_value: int) -> int:
         offset = address & 3
         base = address & ~3
-        word = self.memory.read(base, 4)
+        word = self.load(base, 4)
         bytes_from_most_significant = offset if self.memory.big_endian else 3 - offset
         if opcode == 0x22:
             keep = (1 << 8 * bytes_from_most_significant) - 1
@@ -468,14 +495,18 @@ class Machine:
             if opcode in (0x22, 0x26):
                 self.set(rt, self.unaligned(opcode, physical_address, rt_value))
             else:
-                value = self.memory.read(physical_address, size)
+                value = self.load(physical_address, size)
                 self.set(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
         elif opcode in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
             address = (rs_value + signed_immediate) & MASK
             size = {0x28: 1, 0x29: 2, 0x2B: 4}.get(opcode, 1)
             self.check_data_address(address, size, store=True)
             physical_address = self.translate(address, store=True)
-            if address == self.halt_address:
+            if self.cache_isolated:
+                return None
+            if self.memory.bus_error(physical_address):
+                raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
+            if physical_address == self.halt_address:
                 self.halted = True
             if opcode in (0x2A, 0x2E):
                 self.store_unaligned(opcode, physical_address, rt_value)

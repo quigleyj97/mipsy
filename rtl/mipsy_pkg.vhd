@@ -94,6 +94,8 @@ package mipsy_pkg is
   constant EXCEPTION_CODE_TLB_STORE            : exception_code_t := "00011";
   constant EXCEPTION_CODE_ADDRESS_ERROR_LOAD   : exception_code_t := "00100";
   constant EXCEPTION_CODE_ADDRESS_ERROR_STORE  : exception_code_t := "00101";
+  constant EXCEPTION_CODE_INSTRUCTION_BUS_ERROR : exception_code_t := "00110";
+  constant EXCEPTION_CODE_DATA_BUS_ERROR       : exception_code_t := "00111";
   constant EXCEPTION_CODE_SYSCALL              : exception_code_t := "01000";
   constant EXCEPTION_CODE_BREAKPOINT           : exception_code_t := "01001";
   constant EXCEPTION_CODE_RESERVED_INSTRUCTION : exception_code_t := "01010";

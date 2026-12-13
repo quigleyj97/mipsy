@@ -24,7 +24,9 @@ end entity;
 
 architecture rtl of mips_soc is
     constant RAM_WORDS: positive := 2 ** RAM_ADDRESS_BITS;
-    constant IO_REGION: std_ulogic_vector(8 downto 0) := "111110000";
+    constant RAM_BASE: std_ulogic_vector(31 downto 0) := x"00000000";
+    constant BOOT_BASE: std_ulogic_vector(31 downto 0) := x"1FC00000";
+    constant IO_BASE: std_ulogic_vector(31 downto 0) := x"1F000000";
     constant LED_OFFSET: std_ulogic_vector(3 downto 0) := x"0";
     constant BUTTON_OFFSET: std_ulogic_vector(3 downto 0) := x"4";
     constant UART_DATA_OFFSET: std_ulogic_vector(3 downto 0) := x"8";
@@ -43,16 +45,25 @@ architecture rtl of mips_soc is
         return contents;
     end function;
 
+    function is_ram_address(address: std_ulogic_vector(31 downto 0)) return boolean is
+        subtype region_bits is natural range 31 downto RAM_ADDRESS_BITS + 2;
+    begin
+        return address(region_bits) = RAM_BASE(region_bits) or address(region_bits) = BOOT_BASE(region_bits);
+    end function;
+
     signal instruction_address: std_ulogic_vector(31 downto 0);
     signal instruction_data: std_ulogic_vector(31 downto 0);
+    signal instruction_bus_error: std_ulogic;
     signal data_address: std_ulogic_vector(31 downto 0);
     signal data_read_enable: std_ulogic;
     signal data_byte_enable: std_ulogic_vector(3 downto 0);
     signal data_write_data: std_ulogic_vector(31 downto 0);
     signal data_read_data: std_ulogic_vector(31 downto 0);
+    signal data_bus_error: std_ulogic;
 
     signal instruction_index: natural range 0 to RAM_WORDS - 1;
     signal data_index: natural range 0 to RAM_WORDS - 1;
+    signal ram_selected: boolean;
     signal io_selected: boolean;
     signal ram_write_enable: std_ulogic_vector(3 downto 0);
     signal ram_read_data: std_ulogic_vector(31 downto 0);
@@ -74,18 +85,29 @@ begin
             reset => reset,
             instruction_address => instruction_address,
             instruction_data => instruction_data,
+            instruction_bus_error => instruction_bus_error,
             data_address => data_address,
             data_read_enable => data_read_enable,
             data_byte_enable => data_byte_enable,
             data_write_data => data_write_data,
             data_read_data => data_read_data,
+            data_bus_error => data_bus_error,
             hardware_interrupts => "000000"
         );
 
     instruction_index <= to_integer(unsigned(instruction_address(RAM_ADDRESS_BITS + 1 downto 2)));
     data_index <= to_integer(unsigned(data_address(RAM_ADDRESS_BITS + 1 downto 2)));
-    io_selected <= data_address(28 downto 20) = IO_REGION;
-    ram_write_enable <= "0000" when io_selected else data_byte_enable;
+    ram_selected <= is_ram_address(data_address);
+    io_selected <= data_address(31 downto 4) = IO_BASE(31 downto 4);
+    ram_write_enable <= data_byte_enable when ram_selected else "0000";
+
+    process(clk)
+    begin
+        if rising_edge(clk) then
+            instruction_bus_error <= '0' when is_ram_address(instruction_address) else '1';
+            data_bus_error <= '0' when ram_selected or io_selected else '1';
+        end if;
+    end process;
 
     lanes: for lane in 0 to 3 generate
         signal contents: byte_lane_t := initial_lane(lane);

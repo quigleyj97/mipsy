@@ -18,10 +18,14 @@ entity mips_cop0 is
         exception_in_delay_slot: in std_ulogic;
         exception_coprocessor: in std_ulogic_vector(1 downto 0);
         exception_program_counter: in std_ulogic_vector(31 downto 0);
+        exception_tlb_multiple_match: in std_ulogic;
         bad_virtual_address_valid: in std_ulogic;
         bad_virtual_address: in std_ulogic_vector(31 downto 0);
         hardware_interrupts: in std_ulogic_vector(5 downto 0);
         interrupt_requested: out std_ulogic;
+        isolated_load: in std_ulogic;
+        cache_isolated: out std_ulogic;
+        tlb_shutdown: out std_ulogic;
         kernel_mode: out std_ulogic;
         cop0_usable: out std_ulogic;
         boot_exception_vectors: out std_ulogic;
@@ -33,13 +37,17 @@ entity mips_cop0 is
         tlb_read_entry_high: in std_ulogic_vector(31 downto 0);
         tlb_read_entry_low: in std_ulogic_vector(31 downto 0);
         probe_hit: in std_ulogic;
+        probe_multiple_match: in std_ulogic;
         probe_index: in std_ulogic_vector(5 downto 0)
     );
 end entity;
 
 architecture rtl of mips_cop0 is
-    constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F040FF3F";
+    constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F04FFF3F";
     constant STATUS_AT_RESET: std_ulogic_vector(31 downto 0) := x"00400000";
+    constant STATUS_CACHE_ISOLATED: natural := 16;
+    constant STATUS_CACHE_MISS: natural := 19;
+    constant STATUS_TLB_SHUTDOWN: natural := 21;
     constant ENTRY_HIGH_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"FFFFFFC0";
     constant ENTRY_LOW_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"FFFFFF00";
     constant FIRST_RANDOM_INDEX: unsigned(5 downto 0) := to_unsigned(63, 6);
@@ -84,6 +92,8 @@ begin
     interrupt_requested <= '1' when status_register(0) = '1'
                                     and (pending_interrupts and status_register(15 downto 8)) /= x"00"
                            else '0';
+    cache_isolated <= status_register(STATUS_CACHE_ISOLATED);
+    tlb_shutdown <= status_register(STATUS_TLB_SHUTDOWN);
     kernel_mode <= not status_register(1);
     cop0_usable <= not status_register(1) or status_register(28);
     boot_exception_vectors <= status_register(22);
@@ -126,6 +136,9 @@ begin
                 bad_virtual_page_number <= (others => '0');
             elsif exception_taken = '1' then
                 status_register(5 downto 0) <= status_register(3 downto 0) & "00";
+                if exception_tlb_multiple_match = '1' then
+                    status_register(STATUS_TLB_SHUTDOWN) <= '1';
+                end if;
                 cause_exception_code <= exception_code;
                 cause_branch_delay <= exception_in_delay_slot;
                 cause_coprocessor <= exception_coprocessor;
@@ -138,12 +151,15 @@ begin
                     bad_virtual_page_number <= bad_virtual_address(30 downto 12);
                     entry_high_register(31 downto 12) <= bad_virtual_address(31 downto 12);
                 end if;
+            elsif isolated_load = '1' then
+                status_register(STATUS_CACHE_MISS) <= '1';
             elsif operation_enable = '1' then
                 case cop0_operation is
                     when COP0_MTC0 =>
                         case register_address is
                             when COP0_REGISTER_STATUS =>
                                 status_register <= write_data and STATUS_WRITABLE_BITS;
+                                status_register(STATUS_TLB_SHUTDOWN) <= tlb_shutdown;
                             when COP0_REGISTER_CAUSE =>
                                 software_interrupts <= write_data(9 downto 8);
                             when COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER =>
@@ -166,6 +182,9 @@ begin
                         entry_low_register <= tlb_read_entry_low;
                     when COP0_TLBP =>
                         probe_failure <= not probe_hit;
+                        if probe_multiple_match = '1' then
+                            status_register(STATUS_TLB_SHUTDOWN) <= '1';
+                        end if;
                         if probe_hit = '1' then
                             index_register <= probe_index;
                         end if;
