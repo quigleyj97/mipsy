@@ -4,7 +4,7 @@ The MIPS processor is a multistage pipelined RISC CPU with a large register
 file, used in a variety of applications from scientific computing to 3d
 rendering and video games. It now lives on mainly in embedded and rad-hard
 applications, but remains of academic interest for it's simplicity and
-conceptual similarity to modern superscalar architectures like ARM64. (Gerry, 2-2)
+conceptual similarity to modern superscalar architectures like ARM64. (Kane, 2-2)
 
 ## Instruction Pipeline
 
@@ -34,11 +34,15 @@ This is where instructions are actually executed in the ALU. The ALU is fed from
 the decode (for immediate mode arguments) and from any selected registers, if
 applicable, and the result is made available to the next stage
 
+Load and store addresses don't go through the ALU. In the R2000, they "are
+computed by a data address adder", which adds the sign-extended 16-bit offset to
+the base register (Killian et al., col. 11).
+
 ### Memory
 
 Updates to the write-through data cache are made here, if relevant, storing
 the result of an instruction or reading a cached memory address to provide to
-the next stage.
+the next stage (Kane, 2-2).
 
 ### Write-back
 
@@ -97,7 +101,7 @@ Documentation). These registers are:
 
 ### Opcode formats
 
-Opcodes for the MIPS ISA come in 3 different formats (Gerry, 3-1):
+Opcodes for the MIPS ISA come in 3 different formats (3-1):
 
  - Immediate mode instructions
  - Jump instructions
@@ -240,13 +244,26 @@ not. If not, accessing it will trigger an exception), and G (whether this TLB
 entry is global to all processes, or requires an exact PID match). In kseg2, G
 lets the kernel access mapped memory without needing to care about the PID.
 
+##### Instruction micro-TLB
+
+Instruction fetches use a second, much smaller TLB (Freitas et al., col. 5).
+IDT documents the same arrangement for its R30xx family, where the micro-TLB
+holds "the two most recently referenced pages" (Integrated Device Technology, *IDT
+R30xx Family* F-8).
+
+When a page isn't in the micro-TLB, the CPU stalls while the 64-entry TLB
+translates the address, and the result is saved in the micro-TLB (Freitas et
+al., col. 7). On the R3051 and R3052 this stall takes one cycle (Integrated
+Device Technology, *IDTR3051* 6-4). Loading `EntryHi` flushes the micro-TLB
+(Integrated Device Technology, *IDT R30xx Family* 13-3).
+
 #### Exception handling
 
 Certain operations can trigger exceptions to be raised, which flip the processor
 into Kernel mode and abandons execution of any instructions still in the
-pipeline (5-1). The kernel can then read exception status registers from COP0 to
-determine how to respond to the exception, and an address where it can resume
-execution.
+pipeline (Kane 5-1). The kernel can then read exception status registers from
+COP0 to determine how to respond to the exception, and an address where it can
+resume execution.
 
 ##### Exception types
 
