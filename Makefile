@@ -7,7 +7,7 @@ FUSESOC := $(PIPENV) run fusesoc --cores-root .
 BUILD   := build
 BITFILE  = $(firstword $(wildcard $(BUILD)/mipsy_*/ulx3s/*.bit))
 
-.PHONY: setup test stubs firmware bitstream prog clean
+.PHONY: setup test mutate stubs firmware bitstream prog clean
 
 setup:
 	$(PIPENV) install
@@ -15,6 +15,9 @@ setup:
 # Runs the cocotb testbenches; copra writes DUT stubs to tests/stubs/ as a side effect.
 test:
 	$(PIPENV) run pytest
+
+mutate:
+	$(PIPENV) run python scripts/mutation_test.py
 
 stubs: test
 

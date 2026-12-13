@@ -97,6 +97,12 @@ class Memory:
     big_endian: bool
     bytes_: dict[int, int] = field(default_factory=dict)
     bus_error_region: range = range(0)
+    # Physical address, write lanes (zero for reads), and active write data.
+    transactions: list[tuple[int, int, int]] = field(default_factory=list)
+
+    def record_request(self, address: int, enables: int = 0, data: int = 0) -> None:
+        mask = sum(0xFF << (8 * lane) for lane in range(4) if enables & (1 << lane))
+        self.transactions.append((address, enables, data & mask))
 
     def bus_error(self, address: int) -> bool:
         return address in self.bus_error_region
@@ -359,9 +365,8 @@ class Machine:
         keep = MASK ^ ((1 << 8 * (bytes_from_most_significant + 1)) - 1)
         return word >> 8 * (3 - bytes_from_most_significant) | rt_value & keep
 
-    def store_unaligned(self, opcode: int, address: int, rt_value: int) -> None:
+    def unaligned_write(self, opcode: int, address: int, rt_value: int) -> tuple[int, int]:
         offset = address & 3
-        base = address & ~3
         bytes_from_most_significant = offset if self.memory.big_endian else 3 - offset
         if opcode == 0x2A:
             lanes = 0xF >> bytes_from_most_significant
@@ -369,7 +374,7 @@ class Machine:
         else:
             lanes = (0xF << (3 - bytes_from_most_significant)) & 0xF
             data = (rt_value << 8 * (3 - bytes_from_most_significant)) & MASK
-        self.memory.bus_write(base, lanes, data)
+        return lanes, data
 
     def execute(self, word: int) -> int | None:
         opcode = word >> 26
@@ -492,6 +497,8 @@ class Machine:
             size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(opcode, 4)
             self.check_data_address(address, 1 if opcode in (0x22, 0x26) else size, store=False)
             physical_address = self.translate(address, store=False)
+            if not self.cache_isolated:
+                self.memory.record_request(physical_address)
             if opcode in (0x22, 0x26):
                 self.set(rt, self.unaligned(opcode, physical_address, rt_value))
             else:
@@ -504,12 +511,20 @@ class Machine:
             physical_address = self.translate(address, store=True)
             if self.cache_isolated:
                 return None
+            if opcode in (0x2A, 0x2E):
+                lanes, data = self.unaligned_write(opcode, physical_address, rt_value)
+            else:
+                offset = physical_address & 3
+                lane = 4 - size - offset if self.memory.big_endian else offset
+                lanes = ((1 << size) - 1) << lane
+                data = rt_value << (8 * lane)
+            self.memory.record_request(physical_address, lanes, data)
             if self.memory.bus_error(physical_address):
                 raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
             if physical_address == self.halt_address:
                 self.halted = True
             if opcode in (0x2A, 0x2E):
-                self.store_unaligned(opcode, physical_address, rt_value)
+                self.memory.bus_write(physical_address, lanes, data)
             else:
                 self.memory.write(physical_address, size, rt_value)
         elif opcode == 0x10:

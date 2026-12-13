@@ -4,12 +4,19 @@ import copy
 import os
 import random
 from collections.abc import Callable
+from itertools import batched, product, zip_longest
 from typing import TYPE_CHECKING, Any
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.handle import LogicArrayObject
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+from core_vectors import (
+    MASK,
+    SENTINEL,
+    arithmetic_vectors,
+    hazard_programs,
+    muldiv_vectors,
+)
 from mips_asm import assemble
 from mips_iss import Machine, Memory
 
@@ -25,6 +32,8 @@ DATA_BASE = 0x4000
 EXCEPTION_LOG = 0x5000
 DUMP_BASE = 0x7000
 COP0_DUMP = 0x7080
+HI_DUMP = 0x70B0
+LO_DUMP = 0x70B4
 HALT_ADDRESS = 0x7FFC
 REFILL_COUNT = 0x7FF0
 BUS_ERROR_REGION = range(0x0800_0000, 0x0C00_0000)
@@ -47,7 +56,7 @@ USER_TLB_MISS_HANDLER = f"""
     nop
 """
 
-EXCEPTION_HANDLER = f"""
+RECORD_EXCEPTION = f"""
 general_exception:
     lw $k0, {EXCEPTION_LOG}($0)
     addiu $k0, $k0, 16
@@ -60,6 +69,9 @@ general_exception:
     sw $k1, {EXCEPTION_LOG - 4}($k0)
     mfc0 $k1, $12
     sw $k1, {EXCEPTION_LOG}($k0)
+"""
+
+EXCEPTION_HANDLER = RECORD_EXCEPTION + """
     mfc0 $k1, $13
     andi $k0, $k1, 0x7c
     addiu $k1, $k0, -24
@@ -103,15 +115,14 @@ EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for regis
     f"mfc0 $t0, ${cop0_register}\nsw $t0, {COP0_DUMP + 4 * index}($0)"
     for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15))
 ) + f"""
+mfhi $t0
+sw $t0, {HI_DUMP}($0)
+mflo $t0
+sw $t0, {LO_DUMP}($0)
 sw $0, {HALT_ADDRESS}($0)
 halt: b halt
 nop
 """
-
-
-def read_or_zero(signal: LogicArrayObject) -> int:
-    value = signal.value
-    return value.to_unsigned() if value.is_resolvable else 0
 
 
 def physical_address(address: int) -> int:
@@ -196,20 +207,26 @@ async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -
 
     for cycle in range(MAX_CYCLES):
         await FallingEdge(dut.clk)
-        instruction_address = read_or_zero(dut.instruction_address)
-        data_address = read_or_zero(dut.data_address)
-        enables = read_or_zero(dut.data_byte_enable) if cycle >= reset_cycles else 0
-        write_data = read_or_zero(dut.data_write_data)
+        # The initial clock transition may precede reset propagation at time zero.
+        instruction_address = dut.instruction_address.value.to_unsigned() if cycle else 0
+        read = cycle >= reset_cycles and bool(int(dut.data_read_enable.value))
+        enables = dut.data_byte_enable.value.to_unsigned() if cycle >= reset_cycles else 0
+        assert not (read and enables), f"simultaneous read and write at cycle {cycle}"
+        data_address = dut.data_address.value.to_unsigned() if read or enables else 0
+        write_data = dut.data_write_data.value.to_unsigned() if enables else 0
+        error = bool(read or enables) and memory.bus_error(data_address)
         await RisingEdge(dut.clk)
-        if enables and not memory.bus_error(data_address):
+        if read or enables:
+            memory.record_request(data_address, enables, write_data)
+        if enables and not error:
             memory.bus_write(data_address, enables, write_data)
             if data_address & ~3 == HALT_ADDRESS:
                 await ClockCycles(dut.clk, 4)
                 return cycle - reset_cycles
         dut.instruction_data.value = memory.bus_read(instruction_address)
-        dut.data_read_data.value = memory.bus_read(data_address)
+        dut.data_read_data.value = memory.bus_read(data_address) if read and not error else 0xDEAD_BEEF
         dut.instruction_bus_error.value = int(memory.bus_error(instruction_address))
-        dut.data_bus_error.value = int(memory.bus_error(data_address))
+        dut.data_bus_error.value = int(error)
         dut.reset.value = int(cycle + 1 < reset_cycles)
         dut.hardware_interrupts.value = interrupts(cycle - reset_cycles, memory)
     raise AssertionError(f"no halt after {MAX_CYCLES} cycles")
@@ -229,6 +246,9 @@ async def compare_with_reference(dut: DUT, hardware: Memory) -> Memory:
     cycles = await run_dut(dut, hardware)
     dut._log.info(f"{machine.retired} instructions, {machine.exceptions_taken} exceptions, {cycles} cycles")
 
+    for index, (want, seen) in enumerate(zip_longest(reference.transactions, hardware.transactions)):
+        assert want == seen, f"data bus request {index} (address, lanes, data): expected {want}, got {seen}"
+
     expected, got = reference.nonzero(), hardware.nonzero()
     differences = sorted(
         set(expected) ^ set(got) | {address for address in expected if got.get(address) != expected[address]}
@@ -238,7 +258,7 @@ async def compare_with_reference(dut: DUT, hardware: Memory) -> Memory:
         for address in differences
     ]
     assert not differences, "memory differs from the reference model:\n" + "\n".join(report[:40])
-    return reference
+    return hardware
 
 
 def exception_log(memory: Memory) -> list[dict[str, int]]:
@@ -252,6 +272,88 @@ def exception_log(memory: Memory) -> list[dict[str, int]]:
 
 def dumped_register(memory: Memory, register: int) -> int:
     return memory.read(DUMP_BASE + 4 * register, 4)
+
+
+async def run_vectors(dut: DUT, lines: list[str], words: int) -> Memory:
+    memory = build_memory("\n".join(lines), {})
+    await run_dut(dut, memory)
+    # Unwritten memory reads as zero, which is a valid result for many vectors.
+    writes = [(addr, lanes) for addr, lanes, _ in memory.transactions if DATA_BASE <= addr < EXCEPTION_LOG]
+    assert writes == [(DATA_BASE + 4 * index, 0xF) for index in range(words)]
+    return memory
+
+
+@cocotb.test()
+async def arithmetic_boundaries(dut: DUT) -> None:
+    for batch in batched(arithmetic_vectors(), 256):
+        lines = []
+        for index, (source, _) in enumerate(batch):
+            lines.extend([f"li $t2, {SENTINEL}", source, f"sw $t2, {DATA_BASE + 4 * index}($0)"])
+        memory = await run_vectors(dut, lines, len(batch))
+        for index, (source, result) in enumerate(batch):
+            expected = SENTINEL if result is None else result & MASK
+            got = memory.read(DATA_BASE + 4 * index, 4)
+            assert got == expected, f"{source}\ngot {got:#010x}, expected {expected:#010x}"
+        codes = [event["cause"] for event in exception_log(memory)]
+        assert codes == [12 << 2 for _, result in batch if result is None]
+
+
+@cocotb.test()
+async def muldiv_boundaries(dut: DUT) -> None:
+    for batch in batched(muldiv_vectors(), 128):
+        lines = []
+        for index, (source, _, _) in enumerate(batch):
+            address = DATA_BASE + 8 * index
+            lines.extend([source, "mfhi $t2", "mflo $t3", f"sw $t2, {address}($0)", f"sw $t3, {address + 4}($0)"])
+        memory = await run_vectors(dut, lines, 2 * len(batch))
+        assert not exception_log(memory)
+        for index, (source, hi, lo) in enumerate(batch):
+            address = DATA_BASE + 8 * index
+            got = memory.read(address, 4), memory.read(address + 4, 4)
+            assert got == (hi & MASK, lo & MASK), f"{source}\nHI/LO {got}"
+        _, last_hi, last_lo = batch[-1]
+        assert (memory.read(HI_DUMP, 4), memory.read(LO_DUMP, 4)) == (last_hi & MASK, last_lo & MASK)
+
+
+@cocotb.test()
+async def pipeline_dependencies(dut: DUT) -> None:
+    for name, source in hazard_programs(BIG_ENDIAN):
+        dut._log.info(f"producer {name}")
+        memory = await check_program(dut, source)
+        assert not exception_log(memory), name
+
+
+@cocotb.test()
+async def forwarding_priority(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        addiu $t0, $0, 7
+        addiu $t0, $0, 13
+        addu $s0, $t0, $t0
+        addiu $t1, $0, 22
+        addiu $t2, $0, 5
+        subu $s1, $t1, $t2
+        addiu $0, $t1, 1
+        addu $s2, $0, $0
+        lw $t3, 0x4000($0)
+        addu $t3, $t3, $t3
+        beq $t3, $s0, taken
+        addiu $s3, $t3, 1
+        addiu $s3, $0, -1
+    taken:
+        jal leaf
+        move $s4, $ra
+    after_call:
+        la $t4, after_call
+        subu $s5, $s4, $t4
+        b done
+        nop
+    leaf:
+        jr $ra
+        nop
+    done:
+        nop
+    """, {0x4000: 13})
+    assert [dumped_register(memory, reg) for reg in (16, 17, 18, 19, 21)] == [26, 17, 0, 27, 0]
 
 
 @cocotb.test()
@@ -455,6 +557,70 @@ async def synchronous_exceptions(dut: DUT) -> None:
     assert [entry["cause"] >> 28 & 3 for entry in log][6:8] == [1, 3]
     assert log[9]["bad_virtual_address"] == 0x4001
     assert dumped_register(memory, 8) == 0
+
+
+@cocotb.test()
+async def precise_exceptions(dut: DUT) -> None:
+    # Each fault has a known PC. The handler resumes at $s7 so neither the
+    # fall-through nor the branch target may execute the younger instruction.
+    faults = (
+        ("addi $t0, $s0, 1", 12, None),
+        ("syscall", 8, None),
+        ("break", 9, None),
+        (".word 0xfc000000", 10, None),
+        (".word 0x48000000", 11, None),
+        ("lw $t0, 0x4001($0)", 4, 0x4001),
+        ("sw $s1, 0x4002($0)", 5, 0x4002),
+        ("lw $t0, 0x1000($0)", 2, 0x1000),
+        ("sw $s1, 0x1004($0)", 3, 0x1004),
+        ("sw $s1, 0x3010($0)", 1, 0x3010),
+        ("lw $t0, 0($s4)", 7, None),
+        ("sw $s1, 4($s4)", 7, None),
+    )
+    branches = ("", "beq $0, $0, target", "bne $0, $0, target", "j target")
+    younger = ("addiu $s2, $s2, 1", "sw $s1, 0x4000($0)", "mtc0 $s1, $4",
+               "mult $s1, $s1", "tlbwi", "jal escaped")
+    for bev, poison in product((0, 0x0040_0000), younger):
+        dut._log.info(f"BEV={bool(bev)}, younger instruction {poison}")
+        lines = [
+            "li $s0, 0x7fffffff", "li $s1, 0x12345678", "lui $s4, 0x8800",
+            "li $t1, 0x800", "mtc0 $t1, $0", "li $t0, 0x55",
+            f"li $t1, {bev | 0xD}", "mtc0 $t1, $12",
+        ]
+        expected = []
+        badva = 0
+        for i, ((instruction, code, address), branch) in enumerate(product(faults, branches)):
+            epc = KERNEL_CODE_BASE + 0x200 + 64 * i
+            lines.extend([
+                f"la $s7, resume{i}", f".org {epc - 4}", "addiu $s3, $s3, 1",
+                branch.replace("target", f"target{i}"), instruction,
+                poison, "nop", "b escaped", "nop",
+                f"target{i}: {poison}", "nop", "b escaped", "nop",
+                f"resume{i}: sw $t0, {0x4100 + 4 * i}($0)",
+            ])
+            if address is not None:
+                badva = address
+            cause = (code << 2) | (0x8000_0000 if branch else 0) | (2 << 28 if code == 11 else 0)
+            expected.append({
+                "cause": cause, "exception_program_counter": epc,
+                "bad_virtual_address": badva, "status": bev | 0x34,
+            })
+        lines.extend(["b finish", "nop", "escaped: addiu $s2, $s2, 1", "jr $s7", "nop",
+                      "finish: tlbr", "mfc0 $s5, $10", "mfc0 $s6, $4"])
+        memory = build_memory("\n".join(lines), {})
+        vector = 0xBFC0_0100 if bev else 0x8000_0000
+        handler = f"{USER_TLB_MISS_HANDLER}\n.org {vector + 0x80}\n{RECORD_EXCEPTION}\njr $s7\nrfe"
+        memory.load_words(physical_address(vector), assemble(handler, vector))
+        await compare_with_reference(dut, memory)
+        assert exception_log(memory) == expected
+        assert memory.read(REFILL_COUNT, 4) == 2 * len(branches)
+        assert all(memory.read(0x4100 + 4 * i, 4) == 0x55 for i in range(len(expected)))
+        assert dumped_register(memory, 19) == len(expected)  # older increments committed
+        assert dumped_register(memory, 18) == dumped_register(memory, 31) == 0
+        assert dumped_register(memory, 21) == 0xC000_8000  # unchanged TLB slot 8
+        assert dumped_register(memory, 22) & 0xFFE0_0000 == 0  # Context.PTEBase
+        assert memory.read(HI_DUMP, 4) == memory.read(LO_DUMP, 4) == 0
+        assert memory.read(0x4000, 4) == memory.read(0x3010, 4) == 0
 
 
 @cocotb.test()

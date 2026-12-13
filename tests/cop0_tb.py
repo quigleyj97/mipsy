@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import cocotb
+from cocotb.triggers import Timer
+from pkg_consts import read_constants
+
+if TYPE_CHECKING:
+    from stubs.mips_cop0 import MipsCop0 as DUT
+else:
+    DUT = Any
+
+OP = read_constants("COP0", "cop0_operation_t")
+INDEX, RANDOM, ENTRYLO, CONTEXT, BADVA, ENTRYHI, STATUS, CAUSE, EPC, PRID = 0, 1, 2, 4, 8, 10, 12, 13, 14, 15
+BEV = 1 << 22
+
+
+async def tick(dut: DUT) -> None:
+    await Timer(1, unit="ns")
+    dut.clk.value = 1
+    await Timer(1, unit="ns")
+    dut.clk.value = 0
+
+
+async def reset(dut: DUT) -> None:
+    dut.clk.value = 0
+    dut.operation_enable.value = 0
+    dut.cop0_operation.value = OP["NONE"]
+    dut.register_address.value = 0
+    dut.write_data.value = 0
+    dut.exception_taken.value = 0
+    dut.exception_code.value = 0
+    dut.exception_in_delay_slot.value = 0
+    dut.exception_coprocessor.value = 0
+    dut.exception_program_counter.value = 0
+    dut.exception_tlb_multiple_match.value = 0
+    dut.bad_virtual_address_valid.value = 0
+    dut.bad_virtual_address.value = 0
+    dut.hardware_interrupts.value = 0
+    dut.isolated_load.value = 0
+    dut.tlb_read_entry_high.value = 0
+    dut.tlb_read_entry_low.value = 0
+    dut.probe_hit.value = 0
+    dut.probe_multiple_match.value = 0
+    dut.probe_index.value = 0
+    dut.reset.value = 1
+    await tick(dut)
+    dut.reset.value = 0
+
+
+async def issue(dut: DUT, operation: str, register: int = 0, value: int = 0) -> None:
+    dut.register_address.value = register
+    dut.write_data.value = value
+    dut.cop0_operation.value = OP[operation]
+    dut.operation_enable.value = 1
+    await tick(dut)
+    dut.operation_enable.value = 0
+    dut.cop0_operation.value = OP["NONE"]
+
+
+async def check(dut: DUT, register: int, expected: int) -> None:
+    dut.register_address.value = register
+    await Timer(1, unit="ns")
+    got = dut.read_data.value.to_unsigned()
+    assert got == expected, f"CP0 ${register} got {got:#010x}, expected {expected:#010x}"
+
+
+@cocotb.test()
+async def reset_and_write_masks(dut: DUT) -> None:
+    await reset(dut)
+    for reg in range(32):
+        await check(dut, reg, {RANDOM: 63 << 8, STATUS: BEV, PRID: 0x100}.get(reg, 0))
+    await issue(dut, "MTC0", RANDOM, 0)
+    await check(dut, RANDOM, 62 << 8)
+    for reg, expected in (
+        (INDEX, 0x3F00), (ENTRYLO, 0xFFFF_FF00), (CONTEXT, 0xFFE0_0000),
+        (BADVA, 0), (ENTRYHI, 0xFFFF_FFC0), (STATUS, 0xF04F_FF3F),
+        (CAUSE, 0x300), (EPC, 0xFFFF_FFFF), (PRID, 0x100),
+    ):
+        await issue(dut, "MTC0", reg, 0xFFFF_FFFF)
+        await check(dut, reg, expected)
+    assert int(dut.cache_isolated.value) == 1
+    assert int(dut.cop0_usable.value) == 1
+    dut.cop0_operation.value = OP["MTC0"]
+    dut.register_address.value = EPC
+    dut.write_data.value = 0
+    await tick(dut)
+    await check(dut, EPC, 0xFFFF_FFFF)
+
+
+@cocotb.test()
+async def exception_stack_and_rfe(dut: DUT) -> None:
+    await reset(dut)
+    for stack in range(64):
+        await issue(dut, "MTC0", STATUS, BEV | stack)
+        assert int(dut.kernel_mode.value) == int(not stack & 2)
+        assert int(dut.cop0_usable.value) == int(not stack & 2)
+        dut.exception_taken.value = 1
+        await tick(dut)
+        dut.exception_taken.value = 0
+        await check(dut, STATUS, BEV | ((stack & 15) << 2))
+        assert int(dut.kernel_mode.value) == 1
+        await issue(dut, "RFE")
+        # RFE keeps the oldest pair and copies it to the previous pair.
+        await check(dut, STATUS, BEV | (stack & 15) | ((stack & 12) << 2))
+
+
+@cocotb.test()
+async def nested_exceptions_and_priority(dut: DUT) -> None:
+    await reset(dut)
+    await issue(dut, "MTC0", STATUS, 0x07)
+    await issue(dut, "MTC0", CAUSE, 0x200)
+    await issue(dut, "MTC0", ENTRYHI, 0xC0)
+    dut.exception_taken.value = 1
+    dut.exception_code.value = 2
+    dut.exception_in_delay_slot.value = 1
+    dut.exception_program_counter.value = 0x8000_1030
+    dut.bad_virtual_address_valid.value = 1
+    dut.bad_virtual_address.value = 0x1234_5678
+    await issue(dut, "MTC0", STATUS, 0xFFFF_FFFF)
+    await check(dut, STATUS, 0x1C)
+    await check(dut, CAUSE, 0x8000_0208)
+    await check(dut, EPC, 0x8000_1030)
+    await check(dut, ENTRYHI, 0x1234_50C0)
+    await check(dut, CONTEXT, 0x12345 << 2)
+
+    dut.exception_code.value = 11
+    dut.exception_coprocessor.value = 3
+    dut.exception_in_delay_slot.value = 0
+    dut.exception_program_counter.value = 0x8000_0090
+    dut.bad_virtual_address_valid.value = 0
+    dut.bad_virtual_address.value = 0
+    await issue(dut, "MTC0", EPC, 0)
+    dut.exception_taken.value = 0
+    await check(dut, EPC, 0x8000_0090)
+    await check(dut, STATUS, 0x30)
+    await check(dut, BADVA, 0x1234_5678)
+    await check(dut, CAUSE, 0x3000_022C)
+    await issue(dut, "MTC0", CAUSE, 0x100)
+    await check(dut, CAUSE, 0x3000_012C)
+    await issue(dut, "RFE")
+    await check(dut, STATUS, 0x3C)
+    await issue(dut, "RFE")
+    await check(dut, STATUS, 0x3F)
+
+
+@cocotb.test()
+async def pending_and_masked_interrupts(dut: DUT) -> None:
+    await reset(dut)
+    for pending in range(256):
+        dut.hardware_interrupts.value = pending >> 2
+        await issue(dut, "MTC0", CAUSE, (pending & 3) << 8)
+        await check(dut, CAUSE, pending << 8)
+        for mask in (0xFF, 0xFF ^ pending, *(1 << bit for bit in range(8))):
+            await issue(dut, "MTC0", STATUS, (mask << 8) | 1)
+            assert int(dut.interrupt_requested.value) == bool(mask & pending), (mask, pending)
+        await issue(dut, "MTC0", STATUS, 0xFF00)
+        assert int(dut.interrupt_requested.value) == 0
+
+
+@cocotb.test()
+async def tlb_operations(dut: DUT) -> None:
+    await reset(dut)
+    dut.cop0_operation.value = OP["TLBWR"]
+    dut.operation_enable.value = 1
+    for cycle in range(113):
+        index = 63 - cycle % 56
+        await check(dut, RANDOM, index << 8)
+        assert int(dut.tlb_write_enable.value) == 1
+        assert int(dut.tlb_write_index.value) == index
+        await tick(dut)
+    dut.operation_enable.value = 0
+    await Timer(1, unit="ns")
+    assert int(dut.tlb_write_enable.value) == 0
+    await issue(dut, "MTC0", INDEX, 5 << 8)
+    dut.cop0_operation.value = OP["TLBWI"]
+    dut.operation_enable.value = 1
+    await Timer(1, unit="ns")
+    assert int(dut.tlb_write_enable.value) == 1
+    assert int(dut.tlb_write_index.value) == 5
+    dut.tlb_read_entry_high.value = 0xDEAD_B040
+    dut.tlb_read_entry_low.value = 0x1234_5700
+    await issue(dut, "TLBR")
+    await check(dut, ENTRYHI, 0xDEAD_B040)
+    await check(dut, ENTRYLO, 0x1234_5700)
+    await issue(dut, "TLBP")
+    await check(dut, INDEX, 0x8000_0500)
+    dut.probe_hit.value = 1
+    dut.probe_index.value = 42
+    await issue(dut, "TLBP")
+    await check(dut, INDEX, 42 << 8)
+    dut.probe_hit.value = 0
+    dut.probe_multiple_match.value = 1
+    await issue(dut, "TLBP")
+    await issue(dut, "MTC0", STATUS, 0)
+    await check(dut, STATUS, 1 << 21)
+    assert int(dut.tlb_shutdown.value) == 1
+    await reset(dut)
+    assert int(dut.tlb_shutdown.value) == 0
