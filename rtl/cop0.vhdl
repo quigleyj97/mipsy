@@ -31,6 +31,7 @@ entity mips_cop0 is
         boot_exception_vectors: out std_ulogic;
         entry_high: out std_ulogic_vector(31 downto 0);
         entry_low: out std_ulogic_vector(31 downto 0);
+        process_id_write_enable: out std_ulogic;
         tlb_index: out std_ulogic_vector(5 downto 0);
         tlb_write_enable: out std_ulogic;
         tlb_write_index: out std_ulogic_vector(5 downto 0);
@@ -100,6 +101,11 @@ begin
 
     entry_high <= entry_high_register;
     entry_low <= entry_low_register;
+    process_id_write_enable <= '1' when operation_enable = '1'
+                                        and (cop0_operation = COP0_TLBR
+                                             or (cop0_operation = COP0_MTC0
+                                                 and register_address = COP0_REGISTER_ENTRY_HIGH))
+                               else '0';
     tlb_index <= index_register;
     tlb_write_enable <= '1' when operation_enable = '1'
                                  and (cop0_operation = COP0_TLBWI or cop0_operation = COP0_TLBWR)

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 else:
     DUT = Any
 
+Mappings = dict[int, tuple[int, int]]
+
 BIG_ENDIAN = os.environ["MIPSY_BIG_ENDIAN"] == "1"
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
@@ -45,6 +47,12 @@ WIRED_MAPPINGS = {
     5: (0x0000_5000, 0x0000_5700),
     6: (0x0000_6000, 0x0000_6700),
     7: (0x0000_7000, 0x0000_7700),
+}
+PAGED_CODE_BASE = 0x0040_0C00
+PAGED_CODE_MAPPINGS = {
+    8: (0x0040_0000, 0x0004_3300),
+    9: (0x0040_1000, 0x0004_1300),
+    10: (0x0040_2000, 0x0004_2300),
 }
 MAX_CYCLES = 20_000
 
@@ -129,15 +137,22 @@ def physical_address(address: int) -> int:
     return address & 0x1FFF_FFFF if address >> 29 in (4, 5) else address
 
 
-def wired_mapping_source() -> str:
+def code_physical_address(address: int, mappings: Mappings) -> int:
+    for entry_high, entry_low in mappings.values():
+        if entry_high >> 12 == address >> 12:
+            return entry_low & 0xFFFF_F000 | address & 0xFFF
+    return physical_address(address)
+
+
+def wired_mapping_source(mappings: Mappings) -> str:
     return "\n".join(
         f"li $t0, {index << 8}\nmtc0 $t0, $0\nli $t0, {entry_high}\nmtc0 $t0, $10\n"
         f"li $t0, {entry_low}\nmtc0 $t0, $2\ntlbwi"
-        for index, (entry_high, entry_low) in WIRED_MAPPINGS.items()
+        for index, (entry_high, entry_low) in mappings.items()
     )
 
 
-def boot_source(code_base: int) -> str:
+def boot_source(code_base: int, mappings: Mappings) -> str:
     return f"""
     j boot
     nop
@@ -160,7 +175,7 @@ clear_tlb:
     addiu $t3, $t3, 1
     bne $t3, $t1, clear_tlb
     nop
-    {wired_mapping_source()}
+    {wired_mapping_source(mappings)}
     mtc0 $0, $0
     mtc0 $0, $2
     mtc0 $0, $10
@@ -171,10 +186,13 @@ clear_tlb:
     """
 
 
-def build_memory(program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE) -> Memory:
+def build_memory(
+    program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE, mappings: Mappings = WIRED_MAPPINGS
+) -> Memory:
     memory = Memory(BIG_ENDIAN, bus_error_region=BUS_ERROR_REGION)
-    memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base), RESET_VECTOR))
-    memory.load_words(physical_address(code_base), assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base))
+    memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base, mappings), RESET_VECTOR))
+    for offset, word in enumerate(assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base)):
+        memory.load_words(code_physical_address(code_base + 4 * offset, mappings), [word])
     for address, word in data.items():
         memory.write(address, 4, word)
     return memory
@@ -1298,6 +1316,128 @@ async def probe_shuts_down_tlb(dut: DUT) -> None:
         assert stored == [0x0040_0000, 0x0060_0000, 0x8000_0100], [hex(word) for word in stored]
 
 
+def subroutine_memory(program: str, subroutines: dict[int, str], code_base: int = KERNEL_CODE_BASE) -> Memory:
+    memory = build_memory(program, {}, code_base)
+    for address, source in subroutines.items():
+        memory.load_words(address, assemble(source, 0))
+    return memory
+
+
+@cocotb.test()
+async def instruction_translation_stalls(dut: DUT) -> None:
+    async def cycles(iterations: int, mapped: bool, callees: tuple[int, ...]) -> int:
+        segment = 0 if mapped else 0x8000
+        calls = "\n".join(f"ori $t9, $s1, {address:#x}\njalr $t9\nnop" for address in callees)
+        memory = subroutine_memory(f"""
+            lui $s1, {segment:#x}
+            addiu $s0, $0, {iterations}
+        loop:
+            {calls}
+            addiu $s0, $s0, -1
+            bne $s0, $0, loop
+            nop
+        """, dict.fromkeys(callees, "jr $ra\naddiu $s2, $s2, 1"), segment << 16 | 0x6000)
+        elapsed = await run_dut(dut, memory)
+        assert exception_log(memory) == []
+        assert dumped_register(memory, 18) == iterations * len(callees)
+        return elapsed
+
+    for callees, first_stalls, stalls_per_iteration in (
+        ((0x6C00,), 1, 0),
+        ((0x4800,), 2, 0),
+        ((0x4800, 0x5800), 1, 2),
+    ):
+        for iterations in (1, 6):
+            stalls = await cycles(iterations, True, callees) - await cycles(iterations, False, callees)
+            expected = first_stalls + stalls_per_iteration * iterations
+            assert stalls == expected, f"{callees}, {iterations} iterations: {stalls} stalls, expected {expected}"
+
+
+@cocotb.test()
+async def remembered_instruction_translations_are_replaced(dut: DUT) -> None:
+    page = 0x0002_0000
+    call = f"li $t9, {page:#x}\njalr $t9\nnop"
+
+    def write_entry(index: int, entry_high: int, entry_low: int) -> str:
+        return (
+            f"li $t0, {index << 8}\nmtc0 $t0, $0\nli $t0, {entry_high:#x}\nmtc0 $t0, $10\n"
+            f"li $t0, {entry_low:#x}\nmtc0 $t0, $2\ntlbwi"
+        )
+
+    subroutines = {
+        0x0004_1000: "jr $ra\naddiu $s0, $s0, 1",
+        0x0004_2000: "jr $ra\naddiu $s0, $s0, 0x10",
+        0x0004_3000: "jr $ra\naddiu $s0, $s0, 0x100",
+    }
+    memory = await compare_with_reference(dut, subroutine_memory(f"""
+        {write_entry(8, page, 0x0004_1200)}
+        {call}
+        {call}
+        li $t0, 0x00042200
+        mtc0 $t0, $2
+        tlbwi
+        {call}
+        {write_entry(9, page | 5 << 6, 0x0004_3200)}
+        {call}
+        li $t0, {page:#x}
+        mtc0 $t0, $10
+        {call}
+        tlbr
+        {call}
+        {write_entry(9, page | 5 << 6, 0x0004_3000)}
+        {call}
+        mtc0 $0, $10
+        {call}
+    """, subroutines))
+    assert dumped_register(memory, 16) == 0x232, hex(dumped_register(memory, 16))
+    log = exception_log(memory)
+    assert [(entry["cause"], entry["bad_virtual_address"]) for entry in log] == [(2 << 2, page)], log
+
+
+@cocotb.test()
+async def tlb_shutdown_discards_remembered_instruction_translation(dut: DUT) -> None:
+    memory = tlb_shutdown_memory("""
+        li $t0, 0x5000
+        jalr $t0
+        nop
+        li $t1, 0x4000
+        mtc0 $t1, $10
+        li $t0, 0x5000
+        jalr $t0
+        nop
+        tlbp
+        nop
+        nop
+        jalr $t0
+        nop
+        sw $s1, 0x4900($s7)
+    """)
+    memory.load_words(0x4000, assemble("jr $ra\naddiu $s1, $s1, 1", 0))
+    await compare_with_reference(dut, memory)
+    assert tlb_shutdown_log(memory, 1) == [[2 << 2, 0x5000, 0x5000, 0x0060_0000, 0x8000_0000]]
+    assert memory.read(0x4900, 4) == 2
+
+
+@cocotb.test()
+async def delay_slot_on_next_page(dut: DUT) -> None:
+    program = """
+        la $ra, returned
+        li $t9, 0x00401ff8
+        jr $t9
+        nop
+    returned:
+        addiu $s3, $s3, 1
+    """
+    for next_page_flags, expected_causes, expected_count in ((0x300, [], 1), (0x100, [0x8000_0008, 0x8], 0)):
+        mappings = WIRED_MAPPINGS | PAGED_CODE_MAPPINGS | {10: (0x0040_2000, 0x0004_2000 | next_page_flags)}
+        memory = build_memory(program, {}, mappings=mappings)
+        memory.load_words(0x0004_1FF8, assemble("addiu $s0, $s0, 1\njr $ra", 0))
+        memory.load_words(0x0004_2000, assemble("addiu $s1, $s1, 1", 0))
+        await compare_with_reference(dut, memory)
+        assert [entry["cause"] for entry in exception_log(memory)] == expected_causes
+        assert [dumped_register(memory, register) for register in (16, 17, 19)] == [1, expected_count, 1]
+
+
 PROGRAM_REGISTERS = [register for register in range(1, 32) if register not in (26, 27)]
 
 
@@ -1404,3 +1544,12 @@ async def random_programs(dut: DUT) -> None:
     for _ in range(12):
         program, data = random_program(randomizer, 300)
         await check_program(dut, program, data)
+
+
+@cocotb.test()
+async def random_programs_across_mapped_pages(dut: DUT) -> None:
+    randomizer = random.Random(0x2010 + BIG_ENDIAN)
+    for _ in range(12):
+        program, data = random_program(randomizer, 300)
+        memory = build_memory(program, data, PAGED_CODE_BASE, WIRED_MAPPINGS | PAGED_CODE_MAPPINGS)
+        await compare_with_reference(dut, memory)

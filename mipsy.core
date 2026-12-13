@@ -15,6 +15,7 @@ filesets:
       - rtl/load_store.vhdl
       - rtl/muldiv.vhdl
       - rtl/tlb.vhdl
+      - rtl/micro_tlb.vhdl
       - rtl/cop0.vhdl
       - rtl/core.vhdl
     file_type: vhdlSource-2008

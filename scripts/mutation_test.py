@@ -40,6 +40,15 @@ MUTATIONS = (
              "unsigned(ex_exception_instruction_address) - 4", "unsigned(ex_exception_instruction_address) - 0"),
     Mutation("faulting store commits", "core", "precise_exceptions", "core",
              "ex_byte_enable when ex_commits", "ex_byte_enable when ex_early_commits"),
+    Mutation("instruction translation survives TLB write", "core", "remembered_instruction_translations_are_replaced",
+             "core", "reset or tlb_write_enable or process_id_write_enable", "reset or process_id_write_enable"),
+    Mutation("instruction translation survives EntryHi write", "core", "remembered_instruction_translations_are_replaced",
+             "core", "reset or tlb_write_enable or process_id_write_enable", "reset or tlb_write_enable"),
+    Mutation("instruction translation survives TLBR", "core", "remembered_instruction_translations_are_replaced",
+             "cop0", "and (cop0_operation = COP0_TLBR", "and (false"),
+    Mutation("instruction translation survives TLB shutdown", "core",
+             "tlb_shutdown_discards_remembered_instruction_translation",
+             "micro_tlb", "(entry_matches(0) or entry_matches(1)) and not tlb_shutdown", "entry_matches(0) or entry_matches(1)"),
 )
 
 
