@@ -50,45 +50,36 @@ architecture rtl of mips_tlb is
     signal entry_matches_instruction: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
     signal entry_matches_data: std_ulogic_vector(ENTRY_COUNT - 1 downto 0);
 
-    function any_set(matches: std_ulogic_vector) return std_ulogic is
+    type match_summary_t is record
+        any_match: std_ulogic;
+        multiple_match: std_ulogic;
+        entry_low: frame_and_flags_t;
+    end record;
+
+    function summarize(matches: std_ulogic_vector; entries: frames_and_flags_t; first: natural; count: positive)
+        return match_summary_t is
+        variable lower: match_summary_t;
+        variable upper: match_summary_t;
+        variable combined: match_summary_t;
     begin
-        if matches = (matches'range => '0') then
-            return '0';
+        if count = 1 then
+            combined.any_match := matches(first);
+            combined.multiple_match := '0';
+            combined.entry_low := entries(first) and (frame_and_flags_t'range => matches(first));
+            return combined;
         end if;
-        return '1';
+        lower := summarize(matches, entries, first, count / 2);
+        upper := summarize(matches, entries, first + count / 2, count / 2);
+        combined.any_match := lower.any_match or upper.any_match;
+        combined.multiple_match := lower.multiple_match or upper.multiple_match
+                                   or (lower.any_match and upper.any_match);
+        combined.entry_low := lower.entry_low or upper.entry_low;
+        return combined;
     end function;
 
-    function positions_with_index_bit(index_bit: natural) return std_ulogic_vector is
-        variable positions: std_ulogic_vector(ENTRY_COUNT - 1 downto 0) := (others => '0');
-    begin
-        for position in 0 to ENTRY_COUNT - 1 loop
-            if (position / 2 ** index_bit) mod 2 = 1 then
-                positions(position) := '1';
-            end if;
-        end loop;
-        return positions;
-    end function;
-
-    function multiple_set(matches: std_ulogic_vector(ENTRY_COUNT - 1 downto 0)) return std_ulogic is
-        variable multiple: std_ulogic := '0';
-    begin
-        for index_bit in 0 to INDEX_BITS - 1 loop
-            multiple := multiple or (any_set(matches and positions_with_index_bit(index_bit))
-                                     and any_set(matches and not positions_with_index_bit(index_bit)));
-        end loop;
-        return multiple;
-    end function;
-
-    function matching_entry_low(matches: std_ulogic_vector; entries: frames_and_flags_t) return std_ulogic_vector is
-        variable combined: frame_and_flags_t := (others => '0');
-    begin
-        for position in 0 to ENTRY_COUNT - 1 loop
-            if matches(position) = '1' then
-                combined := combined or entries(position);
-            end if;
-        end loop;
-        return combined & x"00";
-    end function;
+    signal probe_summary: match_summary_t;
+    signal instruction_summary: match_summary_t;
+    signal data_summary: match_summary_t;
 
     alias entry_virtual_page_number is entry_high(31 downto 12);
     alias entry_process_id is entry_high(11 downto 6);
@@ -124,15 +115,18 @@ begin
                                         else '0';
     end generate;
 
-    probe_multiple_match <= multiple_set(entry_matches_probe);
-    probe_hit <= any_set(entry_matches_probe) and not probe_multiple_match and not tlb_shutdown;
-    instruction_lookup_multiple_match <= multiple_set(entry_matches_instruction);
-    instruction_lookup_hit <= any_set(entry_matches_instruction) and not instruction_lookup_multiple_match
+    probe_summary <= summarize(entry_matches_probe, frames_and_flags, 0, ENTRY_COUNT);
+    instruction_summary <= summarize(entry_matches_instruction, frames_and_flags, 0, ENTRY_COUNT);
+    data_summary <= summarize(entry_matches_data, frames_and_flags, 0, ENTRY_COUNT);
+    probe_multiple_match <= probe_summary.multiple_match;
+    probe_hit <= probe_summary.any_match and not probe_summary.multiple_match and not tlb_shutdown;
+    instruction_lookup_multiple_match <= instruction_summary.multiple_match;
+    instruction_lookup_hit <= instruction_summary.any_match and not instruction_summary.multiple_match
                               and not tlb_shutdown;
-    instruction_lookup_entry_low <= matching_entry_low(entry_matches_instruction, frames_and_flags);
-    data_lookup_multiple_match <= multiple_set(entry_matches_data);
-    data_lookup_hit <= any_set(entry_matches_data) and not data_lookup_multiple_match and not tlb_shutdown;
-    data_lookup_entry_low <= matching_entry_low(entry_matches_data, frames_and_flags);
+    instruction_lookup_entry_low <= instruction_summary.entry_low & x"00";
+    data_lookup_multiple_match <= data_summary.multiple_match;
+    data_lookup_hit <= data_summary.any_match and not data_summary.multiple_match and not tlb_shutdown;
+    data_lookup_entry_low <= data_summary.entry_low & x"00";
 
     process(all)
         variable encoded: unsigned(5 downto 0);
