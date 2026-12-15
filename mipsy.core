@@ -41,6 +41,16 @@ filesets:
       - targets/ulx3s/ulx3s.lpf
     file_type: LPF
 
+  ax7203_rtl:
+    files:
+      - targets/ax7203/ax7203_top.vhd
+    file_type: vhdlSource-2008
+
+  ax7203_constraints:
+    files:
+      - targets/ax7203/ax7203.xdc
+    file_type: xdc
+
 generators:
   ghdl_synth:
     interpreter: python3
@@ -72,3 +82,10 @@ targets:
       frontends: [nextpnr]
       arch: ecp5
       nextpnr_options: [--85k, --package, CABGA381]
+  ax7203:
+    description: ALINX AX7203 (XC7A200T) bitstream via Vivado
+    filesets: [rtl, firmware, soc, ax7203_rtl, ax7203_constraints]
+    toplevel: ax7203_top
+    flow: vivado
+    flow_options:
+      part: xc7a200tfbg484-2
