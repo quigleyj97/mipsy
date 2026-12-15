@@ -16,16 +16,16 @@ ENTRY_COUNT = 2
 
 class Model:
     def __init__(self) -> None:
-        self.translations: dict[int, int] = {}
+        self.translations: dict[int, tuple[int, bool]] = {}
 
     def use(self, page: int) -> None:
         if page in self.translations:
             self.translations[page] = self.translations.pop(page)
 
-    def fill(self, page: int, frame: int) -> None:
+    def fill(self, page: int, frame: int, noncacheable: bool) -> None:
         if len(self.translations) == ENTRY_COUNT:
             del self.translations[next(iter(self.translations))]
-        self.translations[page] = frame
+        self.translations[page] = (frame, noncacheable)
 
 
 async def start(dut: DUT) -> Model:
@@ -34,6 +34,7 @@ async def start(dut: DUT) -> Model:
     dut.fill_enable.value = 0
     dut.fill_page.value = 0
     dut.fill_frame.value = 0
+    dut.fill_noncacheable.value = 0
     dut.lookup_page.value = 0
     dut.flush.value = 1
     await tick(dut)
@@ -56,13 +57,18 @@ async def lookup(dut: DUT, model: Model, page: int, shutdown: bool = False) -> N
     where = f"page {page:#x}, shutdown {shutdown}, remembered {model.translations}"
     assert int(dut.lookup_hit.value) == expected_hit, where
     if expected_hit:
-        assert dut.lookup_frame.value.to_unsigned() == model.translations[page], where
+        frame, noncacheable = model.translations[page]
+        assert dut.lookup_frame.value.to_unsigned() == frame, where
+        assert int(dut.lookup_noncacheable.value) == noncacheable, where
 
 
-async def fill(dut: DUT, model: Model, page: int, frame: int, flush: bool = False) -> None:
+async def fill(
+    dut: DUT, model: Model, page: int, frame: int, flush: bool = False, noncacheable: bool = False
+) -> None:
     dut.lookup_page.value = page
     dut.fill_page.value = page
     dut.fill_frame.value = frame
+    dut.fill_noncacheable.value = int(noncacheable)
     dut.fill_enable.value = 1
     dut.flush.value = int(flush)
     await tick(dut)
@@ -71,7 +77,7 @@ async def fill(dut: DUT, model: Model, page: int, frame: int, flush: bool = Fals
     if flush:
         model.translations.clear()
     else:
-        model.fill(page, frame)
+        model.fill(page, frame, noncacheable)
 
 
 @cocotb.test()
@@ -124,4 +130,11 @@ async def random_operations(dut: DUT) -> None:
             await tick(dut)
             model.use(page)
         else:
-            await fill(dut, model, page, randomizer.getrandbits(20), flush=randomizer.randrange(20) == 0)
+            await fill(
+                dut,
+                model,
+                page,
+                randomizer.getrandbits(20),
+                flush=randomizer.randrange(20) == 0,
+                noncacheable=bool(randomizer.getrandbits(1)),
+            )

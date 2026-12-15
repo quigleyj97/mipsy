@@ -4,12 +4,13 @@ import copy
 import os
 import random
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import batched, product, zip_longest
 from typing import TYPE_CHECKING, Any
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge
 from core_vectors import (
     MASK,
     SENTINEL,
@@ -28,6 +29,7 @@ else:
 Mappings = dict[int, tuple[int, int]]
 
 BIG_ENDIAN = os.environ["MIPSY_BIG_ENDIAN"] == "1"
+WAIT_STATES = os.environ.get("MIPSY_WAIT_STATES") == "1"
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -54,7 +56,8 @@ PAGED_CODE_MAPPINGS = {
     9: (0x0040_1000, 0x0004_1300),
     10: (0x0040_2000, 0x0004_2300),
 }
-MAX_CYCLES = 20_000
+MAX_CYCLES = 80_000 if WAIT_STATES else 20_000
+RANDOM_SAMPLES = 1024 if WAIT_STATES else 224
 
 USER_TLB_MISS_HANDLER = f"""
     lw $k0, {REFILL_COUNT}($0)
@@ -199,52 +202,133 @@ def build_memory(
 
 
 InterruptSchedule = Callable[[int, Memory], int]
+BusRequest = tuple[str, int, int]
 
 
 def no_interrupts(cycle: int, memory: Memory) -> int:
     return 0
 
 
-async def run_dut(dut: DUT, memory: Memory, interrupts: InterruptSchedule = no_interrupts) -> int:
+async def run_dut(
+    dut: DUT,
+    memory: Memory,
+    interrupts: InterruptSchedule = no_interrupts,
+    requests: list[BusRequest] | None = None,
+) -> int:
     clock = Clock(dut.clk, 10, unit="ns")
     clock.start(start_high=False)
     try:
-        return await clocked_run(dut, memory, interrupts)
+        return await clocked_run(dut, memory, interrupts, requests)
     finally:
         clock.stop()
 
 
-async def clocked_run(dut: DUT, memory: Memory, interrupts: InterruptSchedule) -> int:
+@dataclass
+class BusResponse:
+    data: int
+    error: bool
+    wait_cycles: int
+
+
+class BusTiming:
+    def __init__(self, randomizer: random.Random | None) -> None:
+        self.randomizer = randomizer
+
+    def wait_cycles(self) -> int:
+        if self.randomizer is None or self.randomizer.random() < 0.6:
+            return 0
+        return self.randomizer.randint(1, 4)
+
+    def stall(self) -> bool:
+        return self.randomizer is not None and self.randomizer.random() < 0.1
+
+    def idle_data(self) -> int:
+        return 0xDEAD_BEEF if self.randomizer is None else self.randomizer.getrandbits(32)
+
+    def idle_error(self) -> int:
+        return 0 if self.randomizer is None else self.randomizer.getrandbits(1)
+
+
+BUS_TIMING = BusTiming(random.Random(0x3A17 + BIG_ENDIAN) if WAIT_STATES else None)
+
+
+def drive_response(wait: Any, data: Any, error: Any, response: BusResponse | None) -> bool:
+    if response is not None and response.wait_cycles == 0:
+        data.value = response.data
+        error.value = int(response.error)
+        wait.value = 0
+        return False
+    data.value = BUS_TIMING.idle_data()
+    error.value = BUS_TIMING.idle_error()
+    if response is not None:
+        response.wait_cycles -= 1
+        waiting = True
+    else:
+        waiting = BUS_TIMING.stall()
+    wait.value = int(waiting)
+    return waiting
+
+
+async def clocked_run(
+    dut: DUT, memory: Memory, interrupts: InterruptSchedule, requests: list[BusRequest] | None
+) -> int:
     reset_cycles = 3
     dut.reset.value = 1
     dut.instruction_data.value = 0
     dut.data_read_data.value = 0
     dut.instruction_bus_error.value = 0
     dut.data_bus_error.value = 0
+    dut.instruction_wait.value = 0
+    dut.data_wait.value = 0
     dut.hardware_interrupts.value = 0
+    instruction_response: BusResponse | None = None
+    data_response: BusResponse | None = None
+    instruction_waiting = data_waiting = False
 
     for cycle in range(MAX_CYCLES):
         await FallingEdge(dut.clk)
-        # The initial clock transition may precede reset propagation at time zero.
-        instruction_address = dut.instruction_address.value.to_unsigned() if cycle else 0
+        if cycle == 0:
+            await ReadOnly()
+        fetch = bool(int(dut.instruction_read_enable.value))
+        instruction_address = dut.instruction_address.value.to_unsigned() if fetch else 0
         read = cycle >= reset_cycles and bool(int(dut.data_read_enable.value))
         enables = dut.data_byte_enable.value.to_unsigned() if cycle >= reset_cycles else 0
         assert not (read and enables), f"simultaneous read and write at cycle {cycle}"
+        assert not ((fetch or read or enables) and (instruction_waiting or data_waiting)), (
+            f"request while a wait input is high at cycle {cycle}"
+        )
         data_address = dut.data_address.value.to_unsigned() if read or enables else 0
         write_data = dut.data_write_data.value.to_unsigned() if enables else 0
         error = bool(read or enables) and memory.bus_error(data_address)
+        if requests is not None and cycle >= reset_cycles:
+            if fetch:
+                requests.append(("instruction", instruction_address, int(dut.instruction_cacheable.value)))
+            if read or enables:
+                requests.append(("data", data_address, int(dut.data_cacheable.value)))
         await RisingEdge(dut.clk)
+        if not instruction_waiting:
+            instruction_response = None
+        if not data_waiting:
+            data_response = None
         if read or enables:
             memory.record_request(data_address, enables, write_data)
+            data_read = memory.bus_read(data_address) if read and not error else BUS_TIMING.idle_data()
+            data_response = BusResponse(data_read, error, BUS_TIMING.wait_cycles())
         if enables and not error:
             memory.bus_write(data_address, enables, write_data)
             if data_address & ~3 == HALT_ADDRESS:
                 await ClockCycles(dut.clk, 4)
                 return cycle - reset_cycles
-        dut.instruction_data.value = memory.bus_read(instruction_address)
-        dut.data_read_data.value = memory.bus_read(data_address) if read and not error else 0xDEAD_BEEF
-        dut.instruction_bus_error.value = int(memory.bus_error(instruction_address))
-        dut.data_bus_error.value = int(error)
+        if fetch:
+            instruction_response = BusResponse(
+                memory.bus_read(instruction_address),
+                memory.bus_error(instruction_address),
+                BUS_TIMING.wait_cycles(),
+            )
+        instruction_waiting = drive_response(
+            dut.instruction_wait, dut.instruction_data, dut.instruction_bus_error, instruction_response
+        )
+        data_waiting = drive_response(dut.data_wait, dut.data_read_data, dut.data_bus_error, data_response)
         dut.reset.value = int(cycle + 1 < reset_cycles)
         dut.hardware_interrupts.value = interrupts(cycle - reset_cycles, memory)
     raise AssertionError(f"no halt after {MAX_CYCLES} cycles")
@@ -256,12 +340,14 @@ async def check_program(
     return await compare_with_reference(dut, build_memory(program, data or {}, code_base))
 
 
-async def compare_with_reference(dut: DUT, hardware: Memory) -> Memory:
+async def compare_with_reference(
+    dut: DUT, hardware: Memory, requests: list[BusRequest] | None = None
+) -> Memory:
     reference = copy.deepcopy(hardware)
     machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS)
     machine.run(MAX_CYCLES)
 
-    cycles = await run_dut(dut, hardware)
+    cycles = await run_dut(dut, hardware, requests=requests)
     dut._log.info(f"{machine.retired} instructions, {machine.exceptions_taken} exceptions, {cycles} cycles")
 
     for index, (want, seen) in enumerate(zip_longest(reference.transactions, hardware.transactions)):
@@ -744,7 +830,7 @@ async def hardware_interrupt(dut: DUT) -> None:
     memory = build_memory(program, {})
 
     def raise_line_until_handled(cycle: int, memory: Memory) -> int:
-        return int(cycle >= 1200 and memory.read(EXCEPTION_LOG + 4, 4) == 0)
+        return int(cycle >= (4800 if WAIT_STATES else 1200) and memory.read(EXCEPTION_LOG + 4, 4) == 0)
 
     await run_dut(dut, memory, raise_line_until_handled)
     log = exception_log(memory)
@@ -757,7 +843,7 @@ async def hardware_interrupt(dut: DUT) -> None:
 
 @cocotb.test()
 async def tlb_registers_and_instructions(dut: DUT) -> None:
-    memory = await check_program(dut, """
+    memory = await check_program(dut, f"""
         li $s1, 8
         li $s2, 64
         lui $s3, 0x1000
@@ -861,7 +947,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
         sw $t1, 0x434c($0)
         mtc0 $0, $0
 
-        li $s1, 224
+        li $s1, {RANDOM_SAMPLES}
         li $s4, 63
         li $s5, 8
     sample_random:
@@ -976,6 +1062,54 @@ async def address_translation(dut: DUT) -> None:
     assert memory.read(REFILL_COUNT, 4) == 4
     assert [memory.read(0x4500 + 4 * offset, 4) for offset in range(4)] == [0x5A5A_1234, 0xCAFE_F00D, 0x40, 0x0001_0180]
     assert dumped_register(memory, 21) == 1 and dumped_register(memory, 22) == 2
+
+
+@cocotb.test()
+async def cacheable_requests(dut: DUT) -> None:
+    noncacheable_mappings = {11: (0x0000_8000, 0x0000_8F00), 12: (0x0000_9000, 0x0000_9F00)}
+    memory = build_memory("""
+        lui $s0, 0x8000
+        lui $s1, 0xa000
+        li $t0, 0x1234
+        sw $t0, 0x4100($s0)
+        lw $t1, 0x4100($s0)
+        sw $t0, 0x4200($s1)
+        lw $t2, 0x4200($s1)
+        sw $t0, 0x4300($0)
+        lw $t3, 0x4300($0)
+        li $s3, 0x8000
+        sw $t0, 0x400($s3)
+        lw $t4, 0x400($s3)
+        ori $t9, $s0, 0x6800
+        jalr $t9
+        nop
+        li $t9, 0x6c00
+        jalr $t9
+        nop
+        li $t9, 0x9000
+        jalr $t9
+        nop
+    """, {}, KERNEL_CODE_BASE, WIRED_MAPPINGS | noncacheable_mappings)
+    for address in (0x6800, 0x6C00, 0x9000):
+        memory.load_words(address, assemble("jr $ra\naddiu $s2, $s2, 1", 0))
+    requests: list[BusRequest] = []
+    await compare_with_reference(dut, memory, requests)
+    assert exception_log(memory) == []
+    assert dumped_register(memory, 18) == 3
+
+    def flags(kind: str, addresses: range) -> set[int]:
+        return {cacheable for seen, address, cacheable in requests if seen == kind and address in addresses}
+
+    assert flags("data", range(0x4100, 0x4104)) == {1}, "KSEG0 data"
+    assert flags("data", range(0x4200, 0x4204)) == {0}, "KSEG1 data"
+    assert flags("data", range(0x4300, 0x4304)) == {1}, "mapped data, N clear"
+    assert flags("data", range(0x8400, 0x8404)) == {0}, "mapped data, N set"
+    assert flags("instruction", range(0x1FC0_0000, 0x1FC0_2000)) == {0}, "KSEG1 code"
+    assert flags("instruction", range(0x6800, 0x6808)) == {1}, "KSEG0 code"
+    assert flags("instruction", range(0x6C00, 0x6C08)) == {1}, "mapped code, N clear"
+    assert flags("instruction", range(0x9000, 0x9008)) == {0}, "mapped code, N set"
+    subroutine_fetches = {address for seen, address, _ in requests if seen == "instruction" and address < 0x1FC0_0000}
+    assert subroutine_fetches == {0x6800, 0x6804, 0x6C00, 0x6C04, 0x9000, 0x9004}, sorted(map(hex, subroutine_fetches))
 
 
 @cocotb.test()
@@ -1323,7 +1457,7 @@ def subroutine_memory(program: str, subroutines: dict[int, str], code_base: int 
     return memory
 
 
-@cocotb.test()
+@cocotb.test(skip=WAIT_STATES)
 async def instruction_translation_stalls(dut: DUT) -> None:
     async def cycles(iterations: int, mapped: bool, callees: tuple[int, ...]) -> int:
         segment = 0 if mapped else 0x8000

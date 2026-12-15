@@ -13,14 +13,19 @@ entity mips_core is
         clk: in std_ulogic;
         reset: in std_ulogic;
         instruction_address: out std_ulogic_vector(31 downto 0);
+        instruction_read_enable: out std_ulogic;
+        instruction_cacheable: out std_ulogic;
         instruction_data: in std_ulogic_vector(31 downto 0);
         instruction_bus_error: in std_ulogic;
+        instruction_wait: in std_ulogic := '0';
         data_address: out std_ulogic_vector(31 downto 0);
+        data_cacheable: out std_ulogic;
         data_read_enable: out std_ulogic;
         data_byte_enable: out std_ulogic_vector(3 downto 0);
         data_write_data: out std_ulogic_vector(31 downto 0);
         data_read_data: in std_ulogic_vector(31 downto 0);
         data_bus_error: in std_ulogic;
+        data_wait: in std_ulogic := '0';
         hardware_interrupts: in std_ulogic_vector(5 downto 0)
     );
 end entity;
@@ -123,6 +128,24 @@ architecture rtl of mips_core is
         write_data => (others => '0')
     );
 
+    signal pipeline_hold: boolean;
+    signal instruction_request: std_ulogic;
+    signal fetch_translation_missing: boolean;
+    signal instruction_response_pending: std_ulogic;
+    signal instruction_response_held: std_ulogic;
+    signal held_instruction: word_t;
+    signal held_instruction_bus_error: std_ulogic;
+    signal fetched_instruction: word_t;
+    signal fetched_instruction_bus_error: std_ulogic;
+    signal instruction_available: std_ulogic;
+    signal data_request: std_ulogic;
+    signal data_response_pending: std_ulogic;
+    signal data_response_held: std_ulogic;
+    signal held_read_data: word_t;
+    signal held_data_bus_error: std_ulogic;
+    signal response_read_data: word_t;
+    signal response_bus_error: std_ulogic;
+
     signal pc: word_t;
     signal pc_next: word_t;
     signal fetch_address: word_t;
@@ -135,9 +158,11 @@ architecture rtl of mips_core is
     signal fetch_tlb_multiple_match: std_ulogic;
     signal instruction_translation_pending: std_ulogic;
     signal fetch_frame: std_ulogic_vector(19 downto 0);
+    signal fetch_noncacheable: std_ulogic;
     signal micro_tlb_flush: std_ulogic;
     signal micro_tlb_hit: std_ulogic;
     signal micro_tlb_frame: std_ulogic_vector(19 downto 0);
+    signal micro_tlb_noncacheable: std_ulogic;
     signal micro_tlb_fill_enable: std_ulogic;
     signal instruction_lookup_page: std_ulogic_vector(19 downto 0);
     signal instruction_lookup_hit: std_ulogic;
@@ -296,6 +321,16 @@ architecture rtl of mips_core is
         return unmapped_physical_address(address);
     end function;
 
+    function cacheable(address: word_t; noncacheable_page: std_ulogic) return std_ulogic is
+    begin
+        if is_mapped(address) then
+            return not noncacheable_page;
+        elsif address(29) = '1' then
+            return '0';
+        end if;
+        return '1';
+    end function;
+
     function matches(register_address: register_address_t; stage_write_register: register_address_t) return std_ulogic is
     begin
         if stage_write_register /= "00000" and stage_write_register = register_address then
@@ -304,6 +339,50 @@ architecture rtl of mips_core is
         return '0';
     end function;
 begin
+
+    pipeline_hold <= instruction_wait = '1' or data_wait = '1';
+
+    fetch_translation_missing <= reset = '0' and not ex_exception and instruction_translation_pending = '0'
+                                 and is_mapped(fetch_address) and micro_tlb_hit = '0';
+    instruction_request <= '0' when pipeline_hold or fetch_translation_missing else '1';
+    instruction_read_enable <= instruction_request;
+    instruction_available <= instruction_response_pending or instruction_response_held;
+    fetched_instruction <= held_instruction when instruction_response_held = '1' else instruction_data;
+    fetched_instruction_bus_error <= held_instruction_bus_error when instruction_response_held = '1' else
+                                     instruction_bus_error;
+
+    response_read_data <= held_read_data when data_response_held = '1' else data_read_data;
+    response_bus_error <= held_data_bus_error when data_response_held = '1' else data_bus_error;
+
+    process(clk)
+    begin
+        if rising_edge(clk) then
+            if instruction_request = '1' then
+                instruction_response_pending <= '1';
+            elsif instruction_wait = '0' then
+                instruction_response_pending <= '0';
+            end if;
+            if reset = '1' or not pipeline_hold then
+                instruction_response_held <= '0';
+            elsif instruction_response_pending = '1' and instruction_wait = '0' then
+                instruction_response_held <= '1';
+                held_instruction <= instruction_data;
+                held_instruction_bus_error <= instruction_bus_error;
+            end if;
+            if data_request = '1' then
+                data_response_pending <= '1';
+            elsif data_wait = '0' then
+                data_response_pending <= '0';
+            end if;
+            if reset = '1' or not pipeline_hold then
+                data_response_held <= '0';
+            elsif data_response_pending = '1' and data_wait = '0' then
+                data_response_held <= '1';
+                held_read_data <= data_read_data;
+                held_data_bus_error <= data_bus_error;
+            end if;
+        end if;
+    end process;
 
     fetch_address <= pc when id_stall else
                      id_target when id_redirect else
@@ -316,10 +395,15 @@ begin
     instruction_lookup_page <= pc(31 downto 12);
     fetch_frame <= instruction_lookup_entry_low(31 downto 12) when instruction_translation_pending = '1' else
                    micro_tlb_frame;
+    fetch_noncacheable <= instruction_lookup_entry_low(11) when instruction_translation_pending = '1' else
+                          micro_tlb_noncacheable;
     fetch_physical_address <= translated_address(fetch_address, fetch_frame);
     instruction_address <= unmapped_physical_address(RESET_VECTOR) when reset = '1' else
                            unmapped_physical_address(exception_vector) when ex_exception else
                            fetch_physical_address;
+    instruction_cacheable <= cacheable(RESET_VECTOR, '0') when reset = '1' else
+                             cacheable(exception_vector, '0') when ex_exception else
+                             cacheable(fetch_address, fetch_noncacheable);
 
     next_fetch_tlb_exception <= '1' when reset = '0' and not ex_exception and instruction_translation_pending = '1'
                                          and (instruction_lookup_hit = '0' or instruction_lookup_entry_low(9) = '0')
@@ -329,7 +413,7 @@ begin
 
     micro_tlb_flush <= reset or tlb_write_enable or process_id_write_enable;
     micro_tlb_fill_enable <= instruction_translation_pending and instruction_lookup_hit
-                             and instruction_lookup_entry_low(9);
+                             and instruction_lookup_entry_low(9) when not pipeline_hold else '0';
 
     u_micro_tlb: entity work.mips_micro_tlb
         port map(
@@ -339,44 +423,48 @@ begin
             lookup_page => fetch_address(31 downto 12),
             lookup_hit => micro_tlb_hit,
             lookup_frame => micro_tlb_frame,
+            lookup_noncacheable => micro_tlb_noncacheable,
             fill_enable => micro_tlb_fill_enable,
             fill_page => instruction_lookup_page,
-            fill_frame => instruction_lookup_entry_low(31 downto 12)
+            fill_frame => instruction_lookup_entry_low(31 downto 12),
+            fill_noncacheable => instruction_lookup_entry_low(11)
         );
 
     process(clk)
     begin
         if rising_edge(clk) then
-            pc <= pc_next;
-            if reset = '1' or ex_exception or instruction_translation_pending = '1' then
-                instruction_translation_pending <= '0';
-            elsif is_mapped(fetch_address) and micro_tlb_hit = '0' then
-                instruction_translation_pending <= '1';
+            if reset = '1' or not pipeline_hold then
+                pc <= pc_next;
+                if reset = '1' or ex_exception or instruction_translation_pending = '1' then
+                    instruction_translation_pending <= '0';
+                elsif is_mapped(fetch_address) and micro_tlb_hit = '0' then
+                    instruction_translation_pending <= '1';
+                end if;
+                fetch_tlb_exception <= next_fetch_tlb_exception;
+                fetch_tlb_refill <= next_fetch_tlb_refill;
+                fetch_tlb_multiple_match <= next_fetch_tlb_multiple_match;
             end if;
-            fetch_tlb_exception <= next_fetch_tlb_exception;
-            fetch_tlb_refill <= next_fetch_tlb_refill;
-            fetch_tlb_multiple_match <= next_fetch_tlb_multiple_match;
             if reset = '1' then
                 id_pc <= (others => '0');
                 id_instruction <= (others => '0');
-            elsif not id_stall then
+            elsif not pipeline_hold and not id_stall then
                 id_pc <= pc;
-                id_instruction <= instruction_data;
+                id_instruction <= fetched_instruction;
             end if;
-            if reset = '1' or ex_exception then
+            if reset = '1' or (ex_exception and not pipeline_hold) then
                 id_valid <= '0';
                 id_in_delay_slot <= '0';
                 id_fetch_tlb_exception <= '0';
                 id_fetch_tlb_refill <= '0';
                 id_fetch_tlb_multiple_match <= '0';
                 id_fetch_bus_error <= '0';
-            elsif not id_stall then
+            elsif not pipeline_hold and not id_stall then
                 id_valid <= '1';
                 id_in_delay_slot <= id_valid and id_is_control_transfer;
                 id_fetch_tlb_exception <= fetch_tlb_exception;
                 id_fetch_tlb_refill <= fetch_tlb_refill;
                 id_fetch_tlb_multiple_match <= fetch_tlb_multiple_match;
-                id_fetch_bus_error <= instruction_bus_error;
+                id_fetch_bus_error <= fetched_instruction_bus_error;
             end if;
         end if;
     end process;
@@ -426,7 +514,7 @@ begin
     id_reads_load_in_memory <= mem_is_load and mem.write_register /= "00000"
                                and ((id_reads_rs = '1' and mem.write_register = id_rs)
                                     or (id_reads_rt = '1' and mem.write_register = id_rt));
-    id_stall <= instruction_translation_pending = '1' or (id_valid = '1' and (
+    id_stall <= instruction_translation_pending = '1' or instruction_available = '0' or (id_valid = '1' and (
                     (id_reads_register_written_by_execute and (id_needs_operands_now or is_load(ex.memory_operation)))
                     or (id_needs_operands_now and id_reads_load_in_memory)
                     or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE))));
@@ -456,7 +544,7 @@ begin
         if rising_edge(clk) then
             if reset = '1' then
                 ex <= EXECUTE_BUBBLE;
-            else
+            elsif not pipeline_hold then
                 ex <= (
                     valid => '1',
                     pc => id_pc,
@@ -627,9 +715,9 @@ begin
         end if;
     end process;
 
-    ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';
-    ex_early_commits <= '1' when ex.valid = '1' and not ex_early_exception else '0';
-    ex_exception_taken <= '1' when ex_exception else '0';
+    ex_commits <= '1' when ex.valid = '1' and not ex_exception and not pipeline_hold else '0';
+    ex_early_commits <= '1' when ex.valid = '1' and not ex_early_exception and not pipeline_hold else '0';
+    ex_exception_taken <= '1' when ex_exception and not pipeline_hold else '0';
     ex_exception_program_counter <= std_ulogic_vector(unsigned(ex_exception_instruction_address) - 4)
                                         when ex_exception_in_delay_slot = '1' else
                                     ex_exception_instruction_address;
@@ -710,6 +798,8 @@ begin
         ex_alu_result when others;
 
     data_address <= translated_address(ex_data_address, data_lookup_entry_low(31 downto 12));
+    data_cacheable <= cacheable(ex_data_address, data_lookup_entry_low(11));
+    data_request <= '1' when ex_commits = '1' and cache_isolated = '0' and ex.memory_operation /= MEMORY_NONE else '0';
     data_read_enable <= '1' when ex_commits = '1' and cache_isolated = '0' and is_load(ex.memory_operation) else '0';
     data_byte_enable <= ex_byte_enable when ex_commits = '1' and cache_isolated = '0' else "0000";
     ex_isolated_load <= '1' when ex_commits = '1' and cache_isolated = '1' and is_load(ex.memory_operation) else '0';
@@ -719,7 +809,7 @@ begin
         if rising_edge(clk) then
             if reset = '1' then
                 mem <= MEMORY_BUBBLE;
-            else
+            elsif not pipeline_hold then
                 mem <= (
                     valid => '1',
                     pc => ex.pc,
@@ -739,8 +829,8 @@ begin
     end process;
 
     mem_bus_error <= mem.valid = '1' and mem.memory_operation /= MEMORY_NONE and mem.cache_isolated = '0'
-                     and data_bus_error = '1';
-    mem_read_data <= (others => '0') when mem.cache_isolated = '1' else data_read_data;
+                     and response_bus_error = '1';
+    mem_read_data <= (others => '0') when mem.cache_isolated = '1' else response_read_data;
 
     u_load: entity work.mips_load_store
         generic map(BIG_ENDIAN => BIG_ENDIAN)
@@ -761,10 +851,14 @@ begin
     process(clk)
     begin
         if rising_edge(clk) then
-            if reset = '1' or mem.valid = '0' or mem_bus_error then
+            if reset = '1' then
                 wb <= WRITEBACK_BUBBLE;
-            else
-                wb <= (valid => '1', write_register => mem.write_register, write_data => mem_result);
+            elsif not pipeline_hold then
+                if mem.valid = '0' or mem_bus_error then
+                    wb <= WRITEBACK_BUBBLE;
+                else
+                    wb <= (valid => '1', write_register => mem.write_register, write_data => mem_result);
+                end if;
             end if;
         end if;
     end process;
