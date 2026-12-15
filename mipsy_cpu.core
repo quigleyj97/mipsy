@@ -1,0 +1,24 @@
+CAPI=2:
+name: ::mipsy_cpu:0.1.0
+
+filesets:
+  # Synthesizable RTL. tests/harness.py reads this list for cocotb simulation,
+  # so the source list lives only here.
+  rtl:
+    logical_name: mipsy
+    files:
+      - rtl/mipsy_pkg.vhd
+      - rtl/alu.vhdl
+      - rtl/regfile.vhdl
+      - rtl/decoder.vhdl
+      - rtl/load_store.vhdl
+      - rtl/muldiv.vhdl
+      - rtl/tlb.vhdl
+      - rtl/micro_tlb.vhdl
+      - rtl/cop0.vhdl
+      - rtl/core.vhdl
+    file_type: vhdlSource-2008
+
+targets:
+  default:
+    filesets: [rtl]

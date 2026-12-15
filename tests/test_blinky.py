@@ -9,7 +9,7 @@ def test_blinky() -> None:
     run_cocotb(
         toplevel="blinky",
         test_module="blinky_tb",
-        filesets=["rtl"],
+        filesets=["blinky"],
         parameters={"COUNTER_BITS": COUNTER_BITS},
         extra_env={"BLINKY_COUNTER_BITS": str(COUNTER_BITS)},
     )

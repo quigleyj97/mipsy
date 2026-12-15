@@ -31,14 +31,29 @@ from pathlib import Path
 import yaml
 
 
-def fileset_files(core_file: Path, filesets: list[str]) -> list[Path]:
+def fileset_files(
+    core_file: Path, filesets: list[str], included: set[str] | None = None
+) -> list[tuple[str, Path]]:
+    included = set() if included is None else included
     core = yaml.safe_load(core_file.read_text())
-    files: list[Path] = []
+    files: list[tuple[str, Path]] = []
     for name in filesets:
-        for entry in core["filesets"][name]["files"]:
+        fileset = core["filesets"][name]
+        for dependency in fileset.get("depend", []):
+            if dependency in included:
+                continue
+            included.add(dependency)
+            dependency_file = next(
+                path for path in core_file.parent.glob("*.core")
+                if yaml.safe_load(path.read_text())["name"] == dependency
+            )
+            dependency_filesets = yaml.safe_load(dependency_file.read_text())["targets"]["default"]["filesets"]
+            files.extend(fileset_files(dependency_file, dependency_filesets, included))
+        library = fileset.get("logical_name", "work")
+        for entry in fileset["files"]:
             # Entries are either "path" or {"path": {per-file options}}.
             path = entry if isinstance(entry, str) else next(iter(entry))
-            files.append(core_file.parent / path)
+            files.append((library, core_file.parent / path))
     return files
 
 
@@ -51,13 +66,15 @@ def main() -> None:
     arch: str = params.get("arch", "ecp5")
     std = str(params.get("std", "08"))
     generics = [f"-g{k}={v}" for k, v in params.get("generics", {}).items()]
-    sources = [str(p) for p in fileset_files(files_root / params["core"], params["filesets"])]
+    sources = fileset_files(files_root / params["core"], params["filesets"])
 
     verilog = Path(f"{top}.v")
     netlist = Path(f"{top}.json")
+    for library, path in sources:
+        subprocess.run(["ghdl", "-a", f"--std={std}", f"--work={library}", str(path)], check=True)
     with verilog.open("w") as out:
         subprocess.run(
-            ["ghdl", "--synth", f"--std={std}", "--out=verilog", *generics, *sources, "-e", top],
+            ["ghdl", "--synth", f"--std={std}", "--out=verilog", *generics, top],
             stdout=out,
             check=True,
         )

@@ -2,7 +2,8 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
-use work.mipsy_pkg.all;
+library mipsy;
+use mipsy.mipsy_pkg.all;
 use work.mipsy_firmware_pkg.all;
 
 entity mips_soc is
@@ -78,7 +79,7 @@ architecture rtl of mips_soc is
     signal receive_acknowledge: std_ulogic;
 begin
 
-    u_core: entity work.mips_core
+    u_core: entity mipsy.mips_core
         generic map(BIG_ENDIAN => BIG_ENDIAN)
         port map(
             clk => clk,

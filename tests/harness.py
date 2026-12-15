@@ -10,23 +10,37 @@ import yaml
 from cocotb_tools.runner import get_runner
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE_FILE = ROOT / "mipsy.core"
 STUB_DIR = ROOT / "tests" / "stubs"
 VHDL_STD = "08"
+DEFAULT_LIBRARY = "top"
 
 
-def fileset_sources(*filesets: str | Path) -> list[Path]:
+def core_filesets() -> dict[str, tuple[Path, dict]]:
+    filesets: dict[str, tuple[Path, dict]] = {}
+    for core_file in sorted(ROOT.glob("*.core")):
+        for name, fileset in yaml.safe_load(core_file.read_text())["filesets"].items():
+            if name in filesets:
+                raise ValueError(f"fileset {name} is declared in {filesets[name][0].name} and {core_file.name}")
+            filesets[name] = (core_file, fileset)
+    return filesets
+
+
+def fileset_libraries(*filesets: str | Path) -> list[tuple[str, list[Path]]]:
     """Return the files of the named filesets, so the core stays the only source list."""
-    core = yaml.safe_load(CORE_FILE.read_text())
-    files: list[Path] = []
+    declared = core_filesets()
+    libraries: list[tuple[str, list[Path]]] = []
     for name in filesets:
         if isinstance(name, Path):
-            files.append(name)
-            continue
-        for entry in core["filesets"][name]["files"]:
-            path = entry if isinstance(entry, str) else next(iter(entry))
-            files.append(ROOT / path)
-    return files
+            library, files = DEFAULT_LIBRARY, [name]
+        else:
+            core_file, fileset = declared[name]
+            library = fileset.get("logical_name", DEFAULT_LIBRARY)
+            files = [core_file.parent / (entry if isinstance(entry, str) else next(iter(entry))) for entry in fileset["files"]]
+        if libraries and libraries[-1][0] == library:
+            libraries[-1][1].extend(files)
+        else:
+            libraries.append((library, files))
+    return libraries
 
 
 def run_cocotb(
@@ -46,18 +60,23 @@ def run_cocotb(
     build_dir = ROOT / "build" / "sim" / toplevel
     params = dict(parameters or {})
     std_args = [f"--std={VHDL_STD}"]
+    libraries = fileset_libraries(*filesets)
+    toplevel_library = libraries[-1][0]
 
     runner = get_runner(sim)
-    runner.build(
-        sources=fileset_sources(*filesets),
-        hdl_toplevel=toplevel,
-        build_dir=build_dir,
-        build_args=std_args,
-        parameters=params,
-        always=True,
-    )
+    for position, (library, sources) in enumerate(libraries):
+        runner.build(
+            sources=sources,
+            hdl_library=library,
+            hdl_toplevel=toplevel if position == len(libraries) - 1 else None,
+            build_dir=build_dir,
+            build_args=std_args,
+            parameters=params,
+            always=True,
+        )
     runner.test(
         hdl_toplevel=toplevel,
+        hdl_toplevel_library=toplevel_library,
         hdl_toplevel_lang="vhdl",
         test_module=["copra.integration.autostub", test_module],
         # GHDL's LLVM/GCC backends leave the elaborated binary in build_dir and

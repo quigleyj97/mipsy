@@ -3,21 +3,9 @@ name: ::mipsy:0.1.0
 description: who knows
 
 filesets:
-  # Synthesizable RTL. tests/harness.py reads this list for cocotb simulation,
-  # so the source list lives only here.
-  rtl:
+  blinky:
     files:
       - rtl/blinky.vhd
-      - rtl/mipsy_pkg.vhd
-      - rtl/alu.vhdl
-      - rtl/regfile.vhdl
-      - rtl/decoder.vhdl
-      - rtl/load_store.vhdl
-      - rtl/muldiv.vhdl
-      - rtl/tlb.vhdl
-      - rtl/micro_tlb.vhdl
-      - rtl/cop0.vhdl
-      - rtl/core.vhdl
     file_type: vhdlSource-2008
 
   firmware:
@@ -26,6 +14,7 @@ filesets:
     file_type: vhdlSource-2008
 
   soc:
+    depend: ["::mipsy_cpu:0.1.0"]
     files:
       - rtl/uart.vhdl
       - rtl/soc.vhdl
@@ -62,14 +51,14 @@ generate:
     generator: ghdl_synth
     parameters:
       core: mipsy.core
-      filesets: [rtl, firmware, soc, ulx3s_rtl]
+      filesets: [firmware, soc, ulx3s_rtl]
       top: ulx3s_top
       arch: ecp5
       std: "08"
 
 targets:
   default:
-    filesets: [rtl]
+    filesets: [firmware, soc]
   # The ULX3S comes as 12F/25F/45F/85F: change --85k to match your board.
   ulx3s:
     description: ULX3S bitstream via GHDL + yosys (generator), nextpnr-ecp5 and ecppack
@@ -84,7 +73,7 @@ targets:
       nextpnr_options: [--85k, --package, CABGA381]
   ax7203:
     description: ALINX AX7203 (XC7A200T) bitstream via Vivado
-    filesets: [rtl, firmware, soc, ax7203_rtl, ax7203_constraints]
+    filesets: [firmware, soc, ax7203_rtl, ax7203_constraints]
     toplevel: ax7203_top
     flow: vivado
     flow_options:

@@ -55,7 +55,8 @@ MUTATIONS = (
 def run(bench: str, tests: set[str], mutation: Mutation | None = None) -> set[str]:
     with tempfile.TemporaryDirectory(prefix="mipsy-mutation-") as directory:
         work = Path(directory)
-        shutil.copy(ROOT / "mipsy.core", work)
+        for core_file in ROOT.glob("*.core"):
+            shutil.copy(core_file, work)
         shutil.copytree(ROOT / "rtl", work / "rtl")
         (work / "tests" / "stubs").mkdir(parents=True)
         for source in (ROOT / "tests").glob("*.py"):
