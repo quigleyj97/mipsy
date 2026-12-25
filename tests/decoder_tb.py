@@ -68,7 +68,7 @@ IMMEDIATE_ALU_MNEMONICS = {
 LOAD_MNEMONICS = {"lb": "LB", "lh": "LH", "lwl": "LWL", "lw": "LW", "lbu": "LBU", "lhu": "LHU", "lwr": "LWR"}
 STORE_MNEMONICS = {"sb": "SB", "sh": "SH", "swl": "SWL", "sw": "SW", "swr": "SWR"}
 BRANCH_MNEMONICS = {"beq": "EQ", "bne": "NE", "blez": "LEZ", "bgtz": "GTZ"}
-REGIMM_CONDITIONS = {0x00: ("LTZ", False), 0x01: ("GEZ", False), 0x10: ("LTZ", True), 0x11: ("GEZ", True)}
+REGIMM_CONDITIONS = {rt: ("GEZ" if rt & 1 else "LTZ", rt & 0x1E == 0x10) for rt in range(32)}
 
 MNEMONIC_BY_FUNCTION_CODE = {v: k for k, v in asm.FUNCTION_CODES.items()}
 MNEMONIC_BY_OPCODE = {v: k for k, v in asm.IMMEDIATE_OPCODES.items()} | {v: k for k, v in asm.JUMP_OPCODES.items()}
@@ -119,9 +119,6 @@ def model(word: int) -> Decoded:
         return decoded
 
     if opcode == 1:
-        if rt not in REGIMM_CONDITIONS:
-            decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
-            return decoded
         condition, link = REGIMM_CONDITIONS[rt]
         decoded.branch_condition, decoded.reads_rs = BRANCH[condition], 1
         if link:

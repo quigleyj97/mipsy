@@ -241,6 +241,7 @@ class Machine:
     bad_virtual_page_number: int = 0
     tlb: list[tuple[int, int]] = field(default_factory=lambda: [(0, 0)] * TLB_ENTRY_COUNT)
     coprocessor2: Coprocessor2 = field(default_factory=Coprocessor2)
+    executing_opcode: int = 0
     pending_load: tuple[int, int] | None = None
     load_delay_old_value: tuple[int, int] | None = None
 
@@ -253,6 +254,8 @@ class Machine:
 
     def set_delayed(self, register: int, value: int) -> None:
         if self.profile is Profile.PLAYSTATION and register:
+            if self.load_delay_old_value is not None and self.load_delay_old_value[0] == register:
+                self.registers[register] = self.load_delay_old_value[1]
             self.pending_load = (register, value & MASK)
         else:
             self.set(register, value)
@@ -492,7 +495,7 @@ class Machine:
         self.check_data_breakpoint(address, store)
         if address % size or (self.user_mode and address & 0x8000_0000):
             code = EXCEPTION_CODE_ADDRESS_ERROR_STORE if store else EXCEPTION_CODE_ADDRESS_ERROR_LOAD
-            raise Trap(code, bad_address=address)
+            raise Trap(code, bad_address=address, coprocessor=self.executing_opcode & 3)
 
     @property
     def cache_isolated(self) -> bool:
@@ -619,6 +622,7 @@ class Machine:
 
     def execute(self, word: int) -> int | None:
         opcode = word >> 26
+        self.executing_opcode = opcode
         rs = (word >> 21) & 31
         rt = (word >> 16) & 31
         rd = (word >> 11) & 31
@@ -646,7 +650,7 @@ class Machine:
                 self.previous_was_control_transfer = True
                 return rs_value
             elif function_code == 0x09:
-                self.set(rd, self.pc + 8)
+                self.set(rd, self.next_pc + 4)
                 self.previous_was_control_transfer = True
                 return rs_value
             elif function_code == 0x0C:
@@ -690,18 +694,16 @@ class Machine:
             return None
 
         if opcode == 1:
-            if rt not in (0x00, 0x01, 0x10, 0x11):
-                raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
             self.previous_was_control_transfer = True
-            if rt & 0x10:
-                self.set(31, self.pc + 8)
+            if rt & 0x1E == 0x10:
+                self.set(31, self.next_pc + 4)
             taken = (rs_value >> 31 == 1) if rt & 1 == 0 else (rs_value >> 31 == 0)
             return branch_target if taken else None
 
         if opcode in (0x02, 0x03):
             self.previous_was_control_transfer = True
             if opcode == 0x03:
-                self.set(31, self.pc + 8)
+                self.set(31, self.next_pc + 4)
             return (self.next_pc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2
 
         if 0x04 <= opcode <= 0x07:

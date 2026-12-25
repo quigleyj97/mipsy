@@ -53,6 +53,7 @@ HAS_COP2 = PROFILE is Profile.PLAYSTATION
 LOAD_DELAY = PROFILE is Profile.PLAYSTATION
 FORWARDS_ISOLATED_ACCESSES = PROFILE is Profile.PLAYSTATION
 CAUSE_BRANCH_TAKEN = 1 << 30 if PROFILE is Profile.PLAYSTATION else 0
+CAUSE_WORD_ADDRESS_ERROR_COPROCESSOR = 3 << 28
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -643,6 +644,7 @@ async def load_delay_slots(dut: DUT) -> None:
         mfc0 $t5, $14
         addu $s4, $t5, $0
         addu $s5, $t5, $0
+        li $t6, 3
         lw $t6, 0x4000($0)
         lw $t6, 0x4004($0)
         addu $s6, $t6, $0
@@ -669,10 +671,57 @@ async def load_delay_slots(dut: DUT) -> None:
         nop
     """)
     assert exception_log(memory) == []
-    assert [dumped_register(memory, register) for register in range(16, 24)] == [1, 7, 5, 1, 9, 0x1234, 7, 11]
+    assert [dumped_register(memory, register) for register in range(16, 24)] == [1, 7, 5, 1, 9, 0x1234, 3, 11]
     assert [dumped_register(memory, register) for register in (2, 3)] == [4, 7]
     assert dumped_register(memory, 5) == memory.read(0x4001, 4)
     assert [dumped_register(memory, register) for register in (6, 7, 25)] == [7, 7, 1]
+
+
+@cocotb.test(skip=not LOAD_DELAY)
+async def consecutive_loads(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 7
+        sw $t0, 0x4000($0)
+        li $t0, 11
+        sw $t0, 0x4004($0)
+        li $t0, 13
+        sw $t0, 0x4008($0)
+        lui $t9, 0x8800
+        li $t1, 3
+        lw $t1, 0x4000($0)
+        lw $t1, 0x4004($0)
+        lw $t1, 0x4008($0)
+        move $s0, $t1
+        move $s1, $t1
+        li $t2, 3
+        lw $t2, 0x4000($0)
+        lw $t2, 0x4001($0)
+        move $s2, $t2
+        li $t3, 3
+        lw $t3, 0x4000($0)
+        lw $t3, 0($t9)
+        move $s3, $t3
+        li $t4, -1
+        lwr $t4, 0x4001($0)
+        lwl $t4, 0x4004($0)
+        move $s4, $t4
+        move $s5, $t4
+        li $t5, 3
+        lw $t5, 0x4000($0)
+        lw $t5, 0x4004($0)
+        beq $t5, $0, done
+        addu $s6, $t5, $0
+        li $t6, 3
+        li $t7, 5
+        lw $t6, 0x4000($0)
+        lw $t7, 0x4004($0)
+        move $s7, $t7
+    done:
+        nop
+    """)
+    assert [entry["cause"] >> 2 & 31 for entry in exception_log(memory)] == [4, 7]
+    assert [dumped_register(memory, register) for register in (16, 17, 18, 19, 20, 22, 23)] == [3, 13, 7, 7, MASK, 11, 5]
+    assert dumped_register(memory, 21) == memory.read(0x4001, 4)
 
 
 @cocotb.test(skip=not LOAD_DELAY)
@@ -902,6 +951,8 @@ async def precise_exceptions(dut: DUT) -> None:
             if address is not None:
                 badva = address
             cause = (code << 2) | (0x8000_0000 if branch else 0) | (2 << 28 if code == 11 else 0)
+            if code in (4, 5):
+                cause |= CAUSE_WORD_ADDRESS_ERROR_COPROCESSOR
             if branch.startswith(("beq", "j")):
                 cause |= CAUSE_BRANCH_TAKEN
             expected.append({
@@ -953,6 +1004,73 @@ async def exceptions_in_delay_slots(dut: DUT) -> None:
     """)
     log = exception_log(memory)
     assert [entry["cause"] >> 31 for entry in log] == [1, 1, 1], log
+
+
+@cocotb.test()
+async def control_transfer_in_taken_delay_slot(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        b first
+        .word 0x10000003
+        b done
+        nop
+    first:
+        addiu $s0, $s0, 1
+        addiu $s0, $s0, 10
+        addiu $s0, $s0, 100
+        addiu $s0, $s0, 1000
+        la $t0, cached
+        lui $t1, 0x2000
+        subu $t0, $t0, $t1
+        jr $t0
+        jal called
+        b done
+        nop
+    cached:
+        addiu $s1, $s1, 1
+        addiu $s1, $s1, 10
+        b done
+        nop
+    called:
+        move $s2, $ra
+        subu $s2, $s2, $t0
+        bgezal $0, linked
+        nop
+    linked:
+        srl $s3, $ra, 28
+        b second
+        .word 0x04110002
+        b done
+        nop
+    second:
+        addiu $s4, $s4, 1
+        addiu $s4, $s4, 10
+        b done
+        nop
+    done:
+        nop
+    """)
+    assert exception_log(memory) == []
+    assert [dumped_register(memory, register) for register in range(16, 21)] == [1001, 1, 4, 9, 1]
+
+
+@cocotb.test()
+async def every_regimm_encoding(dut: DUT) -> None:
+    lines = []
+    expected = []
+    for negative, rt in product((False, True), range(32)):
+        address = DATA_BASE + 8 * len(expected)
+        lines += [
+            f"li $s0, {-5 if negative else 5}", "li $ra, 0", "li $s1, 1", f".word {0x0600_0002 | rt << 16:#x}", "nop",
+            "move $s1, $0", "sltu $s2, $0, $ra", f"sw $s1, {address}($0)", f"sw $s2, {address + 4}($0)",
+        ]
+        expected.append((int(negative != bool(rt & 1)), int(rt in (0x10, 0x11))))
+    memory = await check_program(dut, "\n".join(lines))
+    assert exception_log(memory) == []
+    outcomes = [
+        (memory.read(DATA_BASE + 8 * index, 4), memory.read(DATA_BASE + 8 * index + 4, 4))
+        for index in range(len(expected))
+    ]
+    assert outcomes == expected
 
 
 @cocotb.test()
@@ -1664,9 +1782,10 @@ async def isolated_accesses_still_check_addresses(dut: DUT) -> None:
         mfc0 $t3, $13
         mtc0 $s1, $12
     """)
-    assert dumped_register(memory, 9) == 4 << 2
+    address_error_cause = 4 << 2 | CAUSE_WORD_ADDRESS_ERROR_COPROCESSOR
+    assert dumped_register(memory, 9) == address_error_cause
     assert dumped_register(memory, 10) == 0x0049_0000
-    assert dumped_register(memory, 11) == (1 << 2 if HAS_TLB else 4 << 2)
+    assert dumped_register(memory, 11) == (1 << 2 if HAS_TLB else address_error_cause)
 
 
 @cocotb.test()

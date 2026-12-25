@@ -9,3 +9,4 @@ results.xml
 tests/stubs/*.pyi
 .DS_Store
 firmware/mipsy_firmware_pkg.vhd
+fusesoc_libraries

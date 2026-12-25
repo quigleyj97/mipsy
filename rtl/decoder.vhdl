@@ -249,11 +249,14 @@ begin
 
             when "000001" =>
                 case rt is
-                    when "00000" => branch(BRANCH_LTZ);
-                    when "00001" => branch(BRANCH_GEZ);
                     when "10000" => branch(BRANCH_LTZ, true);
                     when "10001" => branch(BRANCH_GEZ, true);
-                    when others => reserved_instruction;
+                    when others =>
+                        if rt(16) = '1' then
+                            branch(BRANCH_GEZ);
+                        else
+                            branch(BRANCH_LTZ);
+                        end if;
                 end case;
 
             when "000010" =>

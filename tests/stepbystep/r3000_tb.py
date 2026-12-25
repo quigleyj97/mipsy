@@ -197,8 +197,10 @@ async def step(dut: DUT, case: dict) -> list[str]:
     check("TAR", int(dut.u_cop0.target_address_register.value), final["TAR"])
     load = final["delay"]["load"]
     check("load.valid", int(dut.load_delay_valid.value), load["target"] > 0)
+    old_register_values = {}
     if dut.load_delay_valid.value:
         check("load.register", int(dut.load_delay_register.value), load["target"])
+        old_register_values[int(dut.load_delay_register.value)] = int(dut.load_delay_value.value)
     await FallingEdge(dut.clk)
     if read and rf.write_enable.value:
         check("load.target", int(rf.write_addr.value), load["target"])
@@ -206,6 +208,8 @@ async def step(dut: DUT, case: dict) -> list[str]:
     else:
         check("load.target", -1, load["target"])
         writeback()
+    for register, old_value in old_register_values.items():
+        registers[register] = old_value
     for i, (actual, expected) in enumerate(zip(registers, final["R"], strict=True)):
         check(f"R{i}", actual, expected)
 

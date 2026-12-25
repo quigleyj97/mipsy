@@ -254,7 +254,6 @@ architecture rtl of mips_core is
     signal id_is_unaligned_load: std_ulogic;
     signal id_rs_operand: word_t;
     signal id_rt_operand: word_t;
-    signal ex_rt_current_value: word_t;
     signal id_load_delay_register: register_address_t;
     signal ex_result_delayed: boolean;
     signal load_delay_valid: std_ulogic;
@@ -590,7 +589,9 @@ begin
                 if ex_commits = '1' and ex_result_delayed and ex.write_register /= "00000" then
                     load_delay_valid <= '1';
                     load_delay_register <= ex.write_register;
-                    load_delay_value <= ex_rt_current_value;
+                    if load_delay_valid = '0' or load_delay_register /= ex.write_register then
+                        load_delay_value <= ex_rt_value;
+                    end if;
                 else
                     load_delay_valid <= '0';
                 end if;
@@ -636,8 +637,8 @@ begin
 
     id_pc_plus_4 <= std_ulogic_vector(unsigned(id_pc) + 4);
     id_target <= id_rs_operand when id_jump_kind = JUMP_REGISTER else
-                 id_pc_plus_4(31 downto 28) & id_instruction(25 downto 0) & "00" when id_jump_kind = JUMP_IMMEDIATE else
-                 std_ulogic_vector(unsigned(id_pc_plus_4) + unsigned(id_immediate(29 downto 0) & "00"));
+                 pc(31 downto 28) & id_instruction(25 downto 0) & "00" when id_jump_kind = JUMP_IMMEDIATE else
+                 std_ulogic_vector(unsigned(pc) + unsigned(id_immediate(29 downto 0) & "00"));
 
     id_redirect <= id_valid = '1' and not id_stall and (id_jump_kind /= JUMP_NONE or id_branch_taken);
 
@@ -701,9 +702,6 @@ begin
                    mem.execute_result when ex.rt_from_memory = '1' else
                    wb.write_data when ex.rt_from_writeback = '1' else
                    ex.rt_value;
-    ex_rt_current_value <= mem_result when ex.rt_from_memory = '1' else
-                           wb.write_data when ex.rt_from_writeback = '1' else
-                           ex.rt_value;
     ex_operand_b <= ex.immediate when ex.operand_b_is_immediate = '1' else ex_rt_value;
     ex_shift_control <= ex_rs_value(4 downto 0) when ex.shift_amount_from_rs = '1' else ex.shift_amount;
 
@@ -818,6 +816,7 @@ begin
             ex_exception_debug_vector <= true;
         elsif ex_data_address_error then
             ex_early_exception <= false;
+            ex_exception_coprocessor <= ex.coprocessor_number;
             if is_load(ex.memory_operation) then
                 ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
             else
@@ -974,7 +973,7 @@ begin
         lo when RESULT_LO,
         cop0_read_data when RESULT_COP0,
         cop2_read_data when RESULT_COP2,
-        std_ulogic_vector(unsigned(ex.pc) + 8) when RESULT_LINK,
+        id_pc_plus_4 when RESULT_LINK,
         ex_alu_result when others;
 
     ex_store_value <= cop2_read_data when ex.cop2_operation = COP2_STORE else ex_rt_value;
