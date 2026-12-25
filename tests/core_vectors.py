@@ -63,7 +63,7 @@ def muldiv_vectors() -> Iterator[tuple[str, int, int]]:
             yield setup + f"div{suffix} $t0, $t1", remainder, quotient
 
 
-def hazard_programs(big_endian: bool) -> Iterator[tuple[str, str]]:
+def hazard_programs(big_endian: bool, load_delay: bool = False) -> Iterator[tuple[str, str]]:
     """Each producer puts the address of a local label in $ra.
 
     That gives every consumer a usable pointer, code target and nonzero operand.
@@ -98,9 +98,11 @@ def hazard_programs(big_endian: bool) -> Iterator[tuple[str, str]]:
         "jalr $s1, $ra\nnop",
         "mtc0 $ra, $14\nmfc0 $v0, $14",
     )
+    delayed_producers = {"lw", "lwl", "lwr", "mfc0"} if load_delay else set()
     for name, producer in producers.items():
         lines = []
-        for n, (consumer, gap) in enumerate(product(consumers, range(4))):
+        first_gap = 1 if name in delayed_producers else 0
+        for n, (consumer, gap) in enumerate(product(consumers, range(first_gap, 4))):
             # For JAL, target is PC+8. Its mandatory slot precedes the gap.
             jump = "jal" if name == "jal" else "b"
             lines.extend([

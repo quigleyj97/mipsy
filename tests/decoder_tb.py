@@ -138,7 +138,7 @@ def model(word: int) -> Decoded:
         elif rs == 0 and not HAS_TLB and rd in TLB_REGISTERS:
             decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
         elif rs == 0 and PROFILE is Profile.PLAYSTATION and rd >= 16:
-            decoded.alu_control, decoded.operand_b_is_immediate, decoded.write_register, decoded.immediate = ALU["LUI"], 1, rt, 0
+            decoded.write_register, decoded.result_source = rt, RESULT["COP0"]
         elif rs == 0:
             decoded.cop0_operation, decoded.write_register, decoded.result_source = COP0["MFC0"], rt, RESULT["COP0"]
         elif rs == 4:
@@ -242,8 +242,8 @@ async def directed_examples(dut: DUT) -> None:
             (asm.mfc0(5, 0), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "cop0_operation": COP0["NONE"]}),
             (asm.mfc0(5, 10), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "write_register": 0}),
             (asm.mfc0(5, 12), {"cop0_operation": COP0["MFC0"], "write_register": 5, "result_source": RESULT["COP0"]}),
-            (asm.mfc0(5, 16), {"cop0_operation": COP0["NONE"], "write_register": 5, "alu_control": ALU["LUI"],
-                               "operand_b_is_immediate": 1, "immediate": 0, "reads_rs": 0}),
+            (asm.mfc0(5, 16), {"cop0_operation": COP0["NONE"], "write_register": 5, "result_source": RESULT["COP0"],
+                               "reads_rs": 0}),
             (asm.mtc0(5, 0), {"cop0_operation": COP0["MTC0"], "exception_kind": EXCEPTION["NONE"]}),
             (asm.cop0_function("tlbwi"), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "cop0_operation": COP0["NONE"]}),
             (asm.cop0_function("rfe"), {"cop0_operation": COP0["RFE"]}),

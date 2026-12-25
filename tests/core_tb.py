@@ -33,6 +33,7 @@ WAIT_STATES = os.environ.get("MIPSY_WAIT_STATES") == "1"
 PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
 HAS_TLB = PROFILE is Profile.R2000
 HAS_COP2 = PROFILE is Profile.PLAYSTATION
+LOAD_DELAY = PROFILE is Profile.PLAYSTATION
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -65,6 +66,7 @@ RANDOM_SAMPLES = 1024 if WAIT_STATES else 224
 
 USER_TLB_MISS_HANDLER = f"""
     lw $k0, {REFILL_COUNT}($0)
+    nop
     addiu $k0, $k0, 1
     sw $k0, {REFILL_COUNT}($0)
     j general_exception
@@ -74,20 +76,26 @@ USER_TLB_MISS_HANDLER = f"""
 RECORD_EXCEPTION = f"""
 general_exception:
     lw $k0, {EXCEPTION_LOG}($0)
+    nop
     addiu $k0, $k0, 16
     sw $k0, {EXCEPTION_LOG}($0)
     mfc0 $k1, $13
+    nop
     sw $k1, {EXCEPTION_LOG - 12}($k0)
     mfc0 $k1, $14
+    nop
     sw $k1, {EXCEPTION_LOG - 8}($k0)
     mfc0 $k1, $8
+    nop
     sw $k1, {EXCEPTION_LOG - 4}($k0)
     mfc0 $k1, $12
+    nop
     sw $k1, {EXCEPTION_LOG}($k0)
 """
 
 EXCEPTION_HANDLER = RECORD_EXCEPTION + """
     mfc0 $k1, $13
+    nop
     andi $k0, $k1, 0x7c
     addiu $k1, $k0, -24
     beq $k1, $0, return_to_caller
@@ -101,6 +109,7 @@ EXCEPTION_HANDLER = RECORD_EXCEPTION + """
 check_fetch_error:
     mfc0 $k0, $14
     mfc0 $k1, $8
+    nop
     bne $k0, $k1, resume_after
     nop
 return_to_caller:
@@ -109,6 +118,7 @@ return_to_caller:
 resume_after:
     mfc0 $k0, $14
     mfc0 $k1, $13
+    nop
     bltz $k1, skip_branch
     nop
     addiu $k0, $k0, 4
@@ -121,13 +131,14 @@ skip_branch:
 resume_interrupted:
     mtc0 $0, $13
     mfc0 $k0, $14
+    nop
     jr $k0
     rfe
 """
 
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
-    f"mfc0 $t0, ${cop0_register}\nsw $t0, {COP0_DUMP + 4 * index}($0)"
+    f"mfc0 $t0, ${cop0_register}\nnop\nsw $t0, {COP0_DUMP + 4 * index}($0)"
     for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (8, 12, 13, 14, 15))
 ) + f"""
 mfhi $t0
@@ -462,7 +473,7 @@ async def muldiv_boundaries(dut: DUT) -> None:
 
 @cocotb.test()
 async def pipeline_dependencies(dut: DUT) -> None:
-    for name, source in hazard_programs(BIG_ENDIAN):
+    for name, source in hazard_programs(BIG_ENDIAN, LOAD_DELAY):
         dut._log.info(f"producer {name}")
         memory = await check_program(dut, source)
         assert not exception_log(memory), name
@@ -498,7 +509,7 @@ async def forwarding_priority(dut: DUT) -> None:
     done:
         nop
     """, {0x4000: 13})
-    assert [dumped_register(memory, reg) for reg in (16, 17, 18, 19, 21)] == [26, 17, 0, 27, 0]
+    assert [dumped_register(memory, reg) for reg in (16, 17, 18, 19, 21)] == [26, 17, 0, MASK if LOAD_DELAY else 27, 0]
 
 
 @cocotb.test()
@@ -526,7 +537,7 @@ async def forwarding_chain(dut: DUT) -> None:
     assert dumped_register(memory, 9) == 0x1234_5679
 
 
-@cocotb.test()
+@cocotb.test(skip=LOAD_DELAY)
 async def load_use_and_branch_on_load(dut: DUT) -> None:
     await check_program(dut, """
         li $a0, 7
@@ -553,6 +564,94 @@ async def load_use_and_branch_on_load(dut: DUT) -> None:
     back:
         addiu $s0, $t6, 1
     """)
+
+
+@cocotb.test(skip=not LOAD_DELAY)
+async def load_delay_slots(dut: DUT) -> None:
+    memory = await check_program(dut, f"""
+        li $t0, 7
+        sw $t0, 0x4000($0)
+        li $t1, 11
+        sw $t1, 0x4004($0)
+        li $t1, 1
+        lw $t1, 0x4000($0)
+        addu $s0, $t1, $0
+        addu $s1, $t1, $0
+        lw $t2, 0x4000($0)
+        addiu $t2, $0, 5
+        addu $s2, $t2, $0
+        li $t3, 3
+        lw $t3, 0x4000($0)
+        beq $t3, $t0, branch_saw_new_value
+        nop
+        addiu $s3, $0, 1
+    branch_saw_new_value:
+        li $t4, 0x1234
+        mtc0 $t4, $14
+        li $t5, 9
+        mfc0 $t5, $14
+        addu $s4, $t5, $0
+        addu $s5, $t5, $0
+        lw $t6, 0x4000($0)
+        lw $t6, 0x4004($0)
+        addu $s6, $t6, $0
+        addu $s7, $t6, $0
+        li $t7, 0x40400000
+        mtc0 $t7, $12
+        mtc2 $t0, $3
+        li $t8, 4
+        mfc2 $t8, $3
+        addu $v0, $t8, $0
+        addu $v1, $t8, $0
+        li $a0, -1
+        {"lwl" if BIG_ENDIAN else "lwr"} $a0, 0x4001($0)
+        {"lwr" if BIG_ENDIAN else "lwl"} $a0, 0x4004($0)
+        nop
+        addu $a1, $a0, $0
+        li $a2, 3
+        lw $a3, 0x4000($0)
+        lw $a2, 0x4000($0)
+        beq $a2, $a3, held_branch_saw_new_value
+        nop
+        addiu $t9, $0, 1
+    held_branch_saw_new_value:
+        nop
+    """)
+    assert exception_log(memory) == []
+    assert [dumped_register(memory, register) for register in range(16, 24)] == [1, 7, 5, 1, 9, 0x1234, 7, 11]
+    assert [dumped_register(memory, register) for register in (2, 3)] == [4, 7]
+    assert dumped_register(memory, 5) == memory.read(0x4001, 4)
+    assert [dumped_register(memory, register) for register in (6, 7, 25)] == [7, 7, 1]
+
+
+@cocotb.test(skip=not LOAD_DELAY)
+async def load_completes_when_delay_slot_faults(dut: DUT) -> None:
+    memory = build_memory("""
+        li $t0, 7
+        sw $t0, 0x4000($0)
+        li $t1, 3
+        lw $t1, 0x4000($0)
+        mtc2 $t1, $0
+        li $t2, 3
+        lw $t2, 0x4000($0)
+        mtc2 $t2, $1
+        mfc2 $s0, $0
+        mfc2 $s1, $1
+    """, {})
+    handler = """
+        mfc0 $k0, $12
+        lui $k1, 0x4000
+        or $k0, $k0, $k1
+        mtc0 $k0, $12
+        mfc0 $k0, $14
+        nop
+        jr $k0
+        rfe
+    """
+    vector = RESET_VECTOR + 0x180
+    memory.load_words(physical_address(vector), assemble(handler, vector))
+    await compare_with_reference(dut, memory)
+    assert [dumped_register(memory, register) for register in (16, 17)] == [7, 3]
 
 
 @cocotb.test()

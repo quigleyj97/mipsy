@@ -167,8 +167,8 @@ begin
                                 or rd = COP0_REGISTER_ENTRY_HIGH) then
                 reserved_instruction;
             elsif PROFILE = PROFILE_PLAYSTATION and unsigned(rd) >= 16 then
-                immediate_alu_operation(ALU_LUI, (others => '0'));
-                reads_rs <= '0';
+                write_register <= rt;
+                result_source <= RESULT_COP0;
             else
                 cop0_operation <= COP0_MFC0;
                 write_register <= rt;

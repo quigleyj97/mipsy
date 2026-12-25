@@ -64,7 +64,7 @@ MUTATIONS = (
     Mutation("commit during hold", "core_with_wait_states", "pipeline_dependencies", "core",
              "ex_commits <= '1' when ex.valid = '1' and not ex_exception and not pipeline_hold else '0';",
              "ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';"),
-    Mutation("decode without instruction", "core_with_wait_states", "random_programs", "core",
+    Mutation("decode without instruction", "core_with_wait_states", "pipeline_dependencies", "core",
              " or instruction_available = '0' or ", " or "),
     Mutation("KSEG1 cached", "core", "cacheable_requests", "core",
              "address(30) = '1' or address(29) = '1'", "address(30) = '1'"),
@@ -105,6 +105,19 @@ MUTATIONS = (
              "ex_store_value <= ex_rt_value;"),
     Mutation("LWC2 writes after bus error", "core_playstation", "random_coprocessor2_programs", "core",
              "mem.cop2_operation = COP2_LOAD and not mem_bus_error", "mem.cop2_operation = COP2_LOAD"),
+    Mutation("no load delay", "core_playstation", "load_delay_slots", "core",
+             "ex_result_delayed <= PROFILE = PROFILE_PLAYSTATION", "ex_result_delayed <= false and PROFILE = PROFILE_PLAYSTATION"),
+    Mutation("load result forwarded to delay slot", "core_playstation", "load_delay_slots", "core",
+             "rs_from_load_delay => matches(id_rs, id_load_delay_register),", "rs_from_load_delay => '0',"),
+    Mutation("LWL merges old value", "core_playstation", "load_delay_slots", "core",
+             "matches(id_rt, id_load_delay_register) and not id_is_unaligned_load",
+             "matches(id_rt, id_load_delay_register)"),
+    Mutation("LWL merge not held", "core_playstation", "load_delay_slots", "core",
+             "(id_reads_register_written_by_execute and ex_result_delayed and id_merges_pending_load)", "false"),
+    Mutation("old value captured from load address", "core_playstation", "load_delay_slots", "core",
+             "ex_rt_current_value <= mem_result when", "ex_rt_current_value <= mem.execute_result when"),
+    Mutation("held branch sees new value", "core_playstation", "load_delay_slots", "core",
+             "id_rs_operand <= load_delay_value when ex.valid = '0'", "id_rs_operand <= load_delay_value when false"),
 )
 
 TESTBENCHES = {

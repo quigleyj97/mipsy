@@ -206,6 +206,8 @@ class Machine:
     bad_virtual_page_number: int = 0
     tlb: list[tuple[int, int]] = field(default_factory=lambda: [(0, 0)] * TLB_ENTRY_COUNT)
     coprocessor2: Coprocessor2 = field(default_factory=Coprocessor2)
+    pending_load: tuple[int, int] | None = None
+    load_delay_old_value: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         self.next_pc = self.pc + 4
@@ -213,6 +215,25 @@ class Machine:
     def set(self, register: int, value: int) -> None:
         if register:
             self.registers[register] = value & MASK
+
+    def set_delayed(self, register: int, value: int) -> None:
+        if self.profile is Profile.PLAYSTATION and register:
+            self.pending_load = (register, value & MASK)
+        else:
+            self.set(register, value)
+
+    def operand(self, register: int) -> int:
+        if self.load_delay_old_value is not None and self.load_delay_old_value[0] == register:
+            return self.load_delay_old_value[1]
+        return self.registers[register]
+
+    def complete_pending_load(self) -> None:
+        self.load_delay_old_value = None
+        if self.pending_load is not None:
+            register, value = self.pending_load
+            self.load_delay_old_value = (register, self.registers[register])
+            self.registers[register] = value
+            self.pending_load = None
 
     def run(self, limit: int) -> None:
         while not self.halted:
@@ -252,6 +273,7 @@ class Machine:
         in_delay_slot = self.previous_was_control_transfer
         self.previous_was_control_transfer = False
         self.retired += 1
+        self.complete_pending_load()
         self.random_index = FIRST_RANDOM_INDEX if self.random_index == LAST_RANDOM_INDEX else self.random_index - 1
         try:
             if self.interrupt_requested():
@@ -397,7 +419,7 @@ class Machine:
         elif rs not in (0, 4) or (rs == 0 and not self.has_tlb and rd in TLB_REGISTERS):
             raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
         elif rs == 0 and self.profile is Profile.PLAYSTATION and rd >= 16:
-            self.set(rt, 0)
+            self.set_delayed(rt, 0)
             return
         if not self.cop0_usable:
             raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE)
@@ -415,9 +437,9 @@ class Machine:
                 if position is not None:
                     self.index = position
         elif rs == 0:
-            self.set(rt, self.read_cop0(rd))
+            self.set_delayed(rt, self.read_cop0(rd))
         else:
-            self.write_cop0(rd, self.registers[rt])
+            self.write_cop0(rd, self.operand(rt))
 
     def cop2_instruction(self, word: int, branch_target: int) -> int | None:
         rs = (word >> 21) & 31
@@ -434,9 +456,9 @@ class Machine:
             self.previous_was_control_transfer = True
             return branch_target if rt == 0 else None
         elif rs in (0, 2):
-            self.set(rt, self.coprocessor2.read((32 if rs == 2 else 0) + rd))
+            self.set_delayed(rt, self.coprocessor2.read((32 if rs == 2 else 0) + rd))
         else:
-            self.coprocessor2.write((32 if rs == 6 else 0) + rd, self.registers[rt])
+            self.coprocessor2.write((32 if rs == 6 else 0) + rd, self.operand(rt))
         return None
 
     def cop2_memory(self, opcode: int, address: int, rt: int) -> None:
@@ -491,7 +513,7 @@ class Machine:
         function_code = word & 63
         immediate = word & 0xFFFF
         signed_immediate = sign_extend(immediate, 16)
-        rs_value, rt_value = self.registers[rs], self.registers[rt]
+        rs_value, rt_value = self.operand(rs), self.operand(rt)
         branch_target = (self.next_pc + (signed_immediate << 2)) & MASK
 
         if opcode == 0:
@@ -609,10 +631,10 @@ class Machine:
             if not self.cache_isolated:
                 self.memory.record_request(physical_address)
             if opcode in (0x22, 0x26):
-                self.set(rt, self.unaligned(opcode, physical_address, rt_value))
+                self.set_delayed(rt, self.unaligned(opcode, physical_address, self.registers[rt]))
             else:
                 value = self.load(physical_address, size)
-                self.set(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
+                self.set_delayed(rt, sign_extend(value, 8 * size) if opcode in (0x20, 0x21) else value)
         elif opcode in (0x28, 0x29, 0x2B, 0x2A, 0x2E):
             address = (rs_value + signed_immediate) & MASK
             size = {0x28: 1, 0x29: 2, 0x2B: 4}.get(opcode, 1)

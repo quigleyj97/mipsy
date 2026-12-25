@@ -55,6 +55,8 @@ architecture rtl of mips_core is
         rt_from_memory: std_ulogic;
         rs_from_writeback: std_ulogic;
         rt_from_writeback: std_ulogic;
+        rs_from_load_delay: std_ulogic;
+        rt_from_load_delay: std_ulogic;
         immediate: word_t;
         shift_amount: register_address_t;
         alu_control: alu_op_t;
@@ -88,6 +90,8 @@ architecture rtl of mips_core is
         rt_from_memory => '0',
         rs_from_writeback => '0',
         rt_from_writeback => '0',
+        rs_from_load_delay => '0',
+        rt_from_load_delay => '0',
         immediate => (others => '0'),
         shift_amount => (others => '0'),
         alu_control => ALU_ADD,
@@ -234,6 +238,16 @@ architecture rtl of mips_core is
     signal id_needs_operands_now: boolean;
     signal id_reads_register_written_by_execute: boolean;
     signal id_reads_load_in_memory: boolean;
+    signal id_merges_pending_load: boolean;
+    signal id_is_unaligned_load: std_ulogic;
+    signal id_rs_operand: word_t;
+    signal id_rt_operand: word_t;
+    signal ex_rt_current_value: word_t;
+    signal id_load_delay_register: register_address_t;
+    signal ex_result_delayed: boolean;
+    signal load_delay_valid: std_ulogic;
+    signal load_delay_register: register_address_t;
+    signal load_delay_value: word_t;
     signal id_stall: boolean;
     signal id_branch_taken: boolean;
     signal id_redirect: boolean;
@@ -526,6 +540,39 @@ begin
 
     id_rs_value <= forward(id_rs, regfile_rs_value, mem.write_register, mem.execute_result);
     id_rt_value <= forward(id_rt, regfile_rt_value, mem.write_register, mem.execute_result);
+    id_rs_operand <= load_delay_value when ex.valid = '0' and load_delay_valid = '1'
+                                           and matches(id_rs, load_delay_register) = '1' else
+                     id_rs_value;
+    id_rt_operand <= load_delay_value when ex.valid = '0' and load_delay_valid = '1'
+                                           and matches(id_rt, load_delay_register) = '1' else
+                     id_rt_value;
+
+    ex_result_delayed <= PROFILE = PROFILE_PLAYSTATION
+                         and (ex.result_source = RESULT_MEMORY or ex.result_source = RESULT_COP0
+                              or ex.result_source = RESULT_COP2);
+    id_load_delay_register <= ex.write_register when ex.valid = '1' and ex_result_delayed else
+                              "00000" when ex.valid = '1' else
+                              load_delay_register when load_delay_valid = '1' else
+                              "00000";
+    id_is_unaligned_load <= '1' when id_memory_operation = MEMORY_LWL or id_memory_operation = MEMORY_LWR else '0';
+    id_merges_pending_load <= id_is_unaligned_load = '1' and ex.write_register /= "00000" and ex.write_register = id_rt;
+
+    process(clk)
+    begin
+        if rising_edge(clk) then
+            if reset = '1' then
+                load_delay_valid <= '0';
+            elsif not pipeline_hold and ex.valid = '1' then
+                if ex_commits = '1' and ex_result_delayed and ex.write_register /= "00000" then
+                    load_delay_valid <= '1';
+                    load_delay_register <= ex.write_register;
+                    load_delay_value <= ex_rt_current_value;
+                else
+                    load_delay_valid <= '0';
+                end if;
+            end if;
+        end if;
+    end process;
 
     id_is_control_transfer <= '1' when id_branch_condition /= BRANCH_NONE or id_jump_kind /= JUMP_NONE else '0';
     id_needs_operands_now <= id_branch_condition /= BRANCH_NONE or id_jump_kind = JUMP_REGISTER;
@@ -541,7 +588,9 @@ begin
                                and ((id_reads_rs = '1' and mem.write_register = id_rs)
                                     or (id_reads_rt = '1' and mem.write_register = id_rt));
     id_stall <= instruction_translation_pending = '1' or instruction_available = '0' or (id_valid = '1' and (
-                    (id_reads_register_written_by_execute and (id_needs_operands_now or is_load(ex.memory_operation)))
+                    (id_reads_register_written_by_execute and ex_result_delayed and id_merges_pending_load)
+                    or (id_reads_register_written_by_execute and not ex_result_delayed
+                        and (id_needs_operands_now or is_load(ex.memory_operation)))
                     or (id_needs_operands_now and id_reads_load_in_memory)
                     or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE))
                     or (id_reads_cop2 and (cop2_busy = '1' or ex.cop2_operation = COP2_ISSUE_COMMAND))
@@ -550,19 +599,19 @@ begin
     process(all)
     begin
         case id_branch_condition is
-            when BRANCH_EQ => id_branch_taken <= id_rs_value = id_rt_value;
-            when BRANCH_NE => id_branch_taken <= id_rs_value /= id_rt_value;
-            when BRANCH_LEZ => id_branch_taken <= signed(id_rs_value) <= 0;
-            when BRANCH_GTZ => id_branch_taken <= signed(id_rs_value) > 0;
-            when BRANCH_LTZ => id_branch_taken <= id_rs_value(31) = '1';
-            when BRANCH_GEZ => id_branch_taken <= id_rs_value(31) = '0';
+            when BRANCH_EQ => id_branch_taken <= id_rs_operand = id_rt_operand;
+            when BRANCH_NE => id_branch_taken <= id_rs_operand /= id_rt_operand;
+            when BRANCH_LEZ => id_branch_taken <= signed(id_rs_operand) <= 0;
+            when BRANCH_GTZ => id_branch_taken <= signed(id_rs_operand) > 0;
+            when BRANCH_LTZ => id_branch_taken <= id_rs_operand(31) = '1';
+            when BRANCH_GEZ => id_branch_taken <= id_rs_operand(31) = '0';
             when BRANCH_COPROCESSOR => id_branch_taken <= id_instruction(16) = '0';
             when others => id_branch_taken <= false;
         end case;
     end process;
 
     id_pc_plus_4 <= std_ulogic_vector(unsigned(id_pc) + 4);
-    id_target <= id_rs_value when id_jump_kind = JUMP_REGISTER else
+    id_target <= id_rs_operand when id_jump_kind = JUMP_REGISTER else
                  id_pc_plus_4(31 downto 28) & id_instruction(25 downto 0) & "00" when id_jump_kind = JUMP_IMMEDIATE else
                  std_ulogic_vector(unsigned(id_pc_plus_4) + unsigned(id_immediate(29 downto 0) & "00"));
 
@@ -584,6 +633,8 @@ begin
                     rt_from_memory => matches(id_rt, ex.write_register),
                     rs_from_writeback => matches(id_rs, mem.write_register),
                     rt_from_writeback => matches(id_rt, mem.write_register),
+                    rs_from_load_delay => matches(id_rs, id_load_delay_register),
+                    rt_from_load_delay => matches(id_rt, id_load_delay_register) and not id_is_unaligned_load,
                     immediate => id_immediate,
                     shift_amount => id_shift_amount,
                     alu_control => id_alu_control,
@@ -616,12 +667,17 @@ begin
         end if;
     end process;
 
-    ex_rs_value <= mem.execute_result when ex.rs_from_memory = '1' else
+    ex_rs_value <= load_delay_value when ex.rs_from_load_delay = '1' else
+                   mem.execute_result when ex.rs_from_memory = '1' else
                    wb.write_data when ex.rs_from_writeback = '1' else
                    ex.rs_value;
-    ex_rt_value <= mem.execute_result when ex.rt_from_memory = '1' else
+    ex_rt_value <= load_delay_value when ex.rt_from_load_delay = '1' else
+                   mem.execute_result when ex.rt_from_memory = '1' else
                    wb.write_data when ex.rt_from_writeback = '1' else
                    ex.rt_value;
+    ex_rt_current_value <= mem_result when ex.rt_from_memory = '1' else
+                           wb.write_data when ex.rt_from_writeback = '1' else
+                           ex.rt_value;
     ex_operand_b <= ex.immediate when ex.operand_b_is_immediate = '1' else ex_rt_value;
     ex_shift_control <= ex_rs_value(4 downto 0) when ex.shift_amount_from_rs = '1' else ex.shift_amount;
 
