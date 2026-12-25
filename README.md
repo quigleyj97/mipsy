@@ -1,5 +1,8 @@
 # mipsy
 
+[![Tests](https://github.com/quigleyj97/mipsy/actions/workflows/tests.yml/badge.svg)](https://github.com/quigleyj97/mipsy/actions/workflows/tests.yml)
+[![ULX3S synthesis](https://github.com/quigleyj97/mipsy/actions/workflows/ulx3s.yml/badge.svg)](https://github.com/quigleyj97/mipsy/actions/workflows/ulx3s.yml)
+
 ## Prerequisites
 
 - [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) with its `bin/` on `PATH`

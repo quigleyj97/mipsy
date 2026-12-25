@@ -1,6 +1,6 @@
 CAPI=2:
 name: ::mipsy:0.1.0
-description: who knows
+description: Testbench and bitstreams for the MIPS core
 
 filesets:
   blinky:

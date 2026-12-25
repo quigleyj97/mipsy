@@ -1,5 +1,6 @@
 CAPI=2:
 name: ::mipsy_cpu:0.1.0
+description: Extensible MIPS I core written in VHDL
 
 filesets:
   # Synthesizable RTL. tests/harness.py reads this list for cocotb simulation,
