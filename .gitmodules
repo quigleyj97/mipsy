@@ -1,0 +1,3 @@
+[submodule "tests/stepbystep/r3000"]
+	path = tests/stepbystep/r3000
+	url = https://github.com/SingleStepTests/r3000.git

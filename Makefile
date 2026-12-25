@@ -11,7 +11,7 @@ BUILD       := build
 ULX3S_BIT    = $(firstword $(wildcard $(BUILD)/mipsy_*/ulx3s/*.bit))
 AX7203_BIT   = $(firstword $(wildcard $(BUILD)/mipsy_*/ax7203/*.bit))
 
-.PHONY: setup test mutate stubs firmware build-dir bitstream \
+.PHONY: setup test stepbystep mutate stubs firmware build-dir bitstream \
         bitstream-ulx3s bitstream-ax7203 prog-ulx3s prog-ax7203 clean
 
 setup:
@@ -20,6 +20,9 @@ setup:
 # Runs the cocotb testbenches; copra writes DUT stubs to tests/stubs/ as a side effect.
 test:
 	$(PIPENV) run pytest
+
+stepbystep:
+	$(PIPENV) run pytest -q -s --tb=short tests/stepbystep_suite.py
 
 mutate:
 	$(PIPENV) run python scripts/mutation_test.py
