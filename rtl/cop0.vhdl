@@ -26,6 +26,13 @@ entity mips_cop0 is
         exception_tlb_multiple_match: in std_ulogic;
         bad_virtual_address_valid: in std_ulogic;
         bad_virtual_address: in std_ulogic_vector(31 downto 0);
+        breakpoint_instruction_address: in std_ulogic_vector(31 downto 0);
+        breakpoint_data_address: in std_ulogic_vector(31 downto 0);
+        breakpoint_data_read: in std_ulogic;
+        breakpoint_data_write: in std_ulogic;
+        breakpoint_record: in std_ulogic;
+        instruction_breakpoint_trap: out std_ulogic;
+        data_breakpoint_trap: out std_ulogic;
         hardware_interrupts: in std_ulogic_vector(5 downto 0);
         interrupt_requested: out std_ulogic;
         isolated_load: in std_ulogic;
@@ -52,6 +59,21 @@ end entity;
 architecture rtl of mips_cop0 is
     constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
     constant HAS_BRANCH_TARGET: boolean := PROFILE = PROFILE_PLAYSTATION;
+    constant HAS_DEBUG_REGISTERS: boolean := PROFILE = PROFILE_PLAYSTATION;
+    constant DEBUG_CONTROL_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"FF80303F";
+    constant DEBUG_ANY_BREAK: natural := 0;
+    constant DEBUG_PROGRAM_COUNTER_BREAK: natural := 1;
+    constant DEBUG_DATA_ADDRESS_BREAK: natural := 2;
+    constant DEBUG_DATA_READ_BREAK: natural := 3;
+    constant DEBUG_DATA_WRITE_BREAK: natural := 4;
+    constant DEBUG_ENABLE: natural := 23;
+    constant DEBUG_PROGRAM_COUNTER_ENABLE: natural := 24;
+    constant DEBUG_DATA_ADDRESS_ENABLE: natural := 25;
+    constant DEBUG_DATA_READ_ENABLE: natural := 26;
+    constant DEBUG_DATA_WRITE_ENABLE: natural := 27;
+    constant DEBUG_KERNEL_ENABLE: natural := 29;
+    constant DEBUG_USER_ENABLE: natural := 30;
+    constant DEBUG_TRAP_ENABLE: natural := 31;
     constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F04FFF3F";
     constant STATUS_AT_RESET: std_ulogic_vector(31 downto 0) := x"00400000";
     constant STATUS_CACHE_ISOLATED: natural := 16;
@@ -80,6 +102,14 @@ architecture rtl of mips_cop0 is
     signal entry_low_register: std_ulogic_vector(31 downto 0);
     signal page_table_base: std_ulogic_vector(10 downto 0);
     signal bad_virtual_page_number: std_ulogic_vector(18 downto 0);
+    signal breakpoint_program_counter_register: std_ulogic_vector(31 downto 0);
+    signal breakpoint_program_counter_mask_register: std_ulogic_vector(31 downto 0);
+    signal breakpoint_data_address_register: std_ulogic_vector(31 downto 0);
+    signal breakpoint_data_address_mask_register: std_ulogic_vector(31 downto 0);
+    signal debug_control_register: std_ulogic_vector(31 downto 0);
+    signal instruction_breakpoint_match: std_ulogic;
+    signal data_read_breakpoint_match: std_ulogic;
+    signal data_write_breakpoint_match: std_ulogic;
 
     function profile_processor_id return std_ulogic_vector is
     begin
@@ -102,6 +132,11 @@ begin
         page_table_base & bad_virtual_page_number & "00" when COP0_REGISTER_CONTEXT,
         entry_high_register when COP0_REGISTER_ENTRY_HIGH,
         target_address_register when COP0_REGISTER_TARGET_ADDRESS,
+        breakpoint_program_counter_register when COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER,
+        breakpoint_data_address_register when COP0_REGISTER_BREAKPOINT_DATA_ADDRESS,
+        debug_control_register when COP0_REGISTER_DEBUG_CONTROL,
+        breakpoint_data_address_mask_register when COP0_REGISTER_BREAKPOINT_DATA_ADDRESS_MASK,
+        breakpoint_program_counter_mask_register when COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER_MASK,
         bad_virtual_address_register when COP0_REGISTER_BAD_VIRTUAL_ADDRESS,
         status_register when COP0_REGISTER_STATUS,
         cause_register when COP0_REGISTER_CAUSE,
@@ -197,6 +232,92 @@ begin
         entry_low_register <= (others => '0');
         page_table_base <= (others => '0');
         bad_virtual_page_number <= (others => '0');
+    end generate;
+
+    instruction_breakpoint_trap <= instruction_breakpoint_match and debug_control_register(DEBUG_TRAP_ENABLE);
+    data_breakpoint_trap <= (data_read_breakpoint_match or data_write_breakpoint_match)
+                            and debug_control_register(DEBUG_TRAP_ENABLE);
+
+    debug_registers: if HAS_DEBUG_REGISTERS generate
+        signal breakpoints_enabled: boolean;
+        signal data_address_matches: boolean;
+    begin
+        breakpoints_enabled <= debug_control_register(DEBUG_ENABLE) = '1'
+                               and ((status_register(1) = '0' and debug_control_register(DEBUG_KERNEL_ENABLE) = '1')
+                                    or (status_register(1) = '1' and debug_control_register(DEBUG_USER_ENABLE) = '1'));
+        instruction_breakpoint_match <= '1' when breakpoints_enabled
+                                                 and debug_control_register(DEBUG_PROGRAM_COUNTER_ENABLE) = '1'
+                                                 and ((breakpoint_instruction_address
+                                                       xor breakpoint_program_counter_register)
+                                                      and breakpoint_program_counter_mask_register) = x"00000000"
+                                        else '0';
+        data_address_matches <= breakpoints_enabled and debug_control_register(DEBUG_DATA_ADDRESS_ENABLE) = '1'
+                                and ((breakpoint_data_address xor breakpoint_data_address_register)
+                                     and breakpoint_data_address_mask_register) = x"00000000";
+        data_read_breakpoint_match <= '1' when data_address_matches and breakpoint_data_read = '1'
+                                               and debug_control_register(DEBUG_DATA_READ_ENABLE) = '1'
+                                      else '0';
+        data_write_breakpoint_match <= '1' when data_address_matches and breakpoint_data_write = '1'
+                                                and debug_control_register(DEBUG_DATA_WRITE_ENABLE) = '1'
+                                       else '0';
+
+        process(clk)
+            variable next_debug_control: std_ulogic_vector(31 downto 0);
+        begin
+            if rising_edge(clk) then
+                if reset = '1' then
+                    breakpoint_program_counter_register <= (others => '0');
+                    breakpoint_program_counter_mask_register <= (others => '0');
+                    breakpoint_data_address_register <= (others => '0');
+                    breakpoint_data_address_mask_register <= (others => '0');
+                    debug_control_register <= (others => '0');
+                else
+                    next_debug_control := debug_control_register;
+                    if operation_enable = '1' and cop0_operation = COP0_MTC0 then
+                        case register_address is
+                            when COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER =>
+                                breakpoint_program_counter_register <= write_data;
+                            when COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER_MASK =>
+                                breakpoint_program_counter_mask_register <= write_data;
+                            when COP0_REGISTER_BREAKPOINT_DATA_ADDRESS =>
+                                breakpoint_data_address_register <= write_data;
+                            when COP0_REGISTER_BREAKPOINT_DATA_ADDRESS_MASK =>
+                                breakpoint_data_address_mask_register <= write_data;
+                            when COP0_REGISTER_DEBUG_CONTROL =>
+                                next_debug_control := write_data and DEBUG_CONTROL_WRITABLE_BITS;
+                            when others =>
+                                null;
+                        end case;
+                    end if;
+                    if breakpoint_record = '1' then
+                        if instruction_breakpoint_match = '1' then
+                            next_debug_control(DEBUG_ANY_BREAK) := '1';
+                            next_debug_control(DEBUG_PROGRAM_COUNTER_BREAK) := '1';
+                        end if;
+                        if data_read_breakpoint_match = '1' and instruction_breakpoint_trap = '0' then
+                            next_debug_control(DEBUG_ANY_BREAK) := '1';
+                            next_debug_control(DEBUG_DATA_ADDRESS_BREAK) := '1';
+                            next_debug_control(DEBUG_DATA_READ_BREAK) := '1';
+                        end if;
+                        if data_write_breakpoint_match = '1' and instruction_breakpoint_trap = '0' then
+                            next_debug_control(DEBUG_ANY_BREAK) := '1';
+                            next_debug_control(DEBUG_DATA_ADDRESS_BREAK) := '1';
+                            next_debug_control(DEBUG_DATA_WRITE_BREAK) := '1';
+                        end if;
+                    end if;
+                    debug_control_register <= next_debug_control;
+                end if;
+            end if;
+        end process;
+    else generate
+        breakpoint_program_counter_register <= (others => '0');
+        breakpoint_program_counter_mask_register <= (others => '0');
+        breakpoint_data_address_register <= (others => '0');
+        breakpoint_data_address_mask_register <= (others => '0');
+        debug_control_register <= (others => '0');
+        instruction_breakpoint_match <= '0';
+        data_read_breakpoint_match <= '0';
+        data_write_breakpoint_match <= '0';
     end generate;
 
     process(clk)

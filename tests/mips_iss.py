@@ -23,10 +23,15 @@ EXCEPTION_CODE_OVERFLOW = 12
 COP0_INDEX = 0
 COP0_RANDOM = 1
 COP0_ENTRY_LOW = 2
+COP0_BREAKPOINT_PROGRAM_COUNTER = 3
 COP0_CONTEXT = 4
+COP0_BREAKPOINT_DATA_ADDRESS = 5
 COP0_TARGET_ADDRESS = 6
+COP0_DEBUG_CONTROL = 7
 COP0_BAD_VIRTUAL_ADDRESS = 8
+COP0_BREAKPOINT_DATA_ADDRESS_MASK = 9
 COP0_ENTRY_HIGH = 10
+COP0_BREAKPOINT_PROGRAM_COUNTER_MASK = 11
 COP0_STATUS = 12
 COP0_CAUSE = 13
 COP0_EXCEPTION_PROGRAM_COUNTER = 14
@@ -41,6 +46,22 @@ GENERAL_EXCEPTION_VECTOR = 0x8000_0080
 BOOT_EXCEPTION_VECTOR = 0xBFC0_0180
 USER_TLB_MISS_VECTOR = 0x8000_0000
 BOOT_USER_TLB_MISS_VECTOR = 0xBFC0_0100
+DEBUG_EXCEPTION_VECTOR = 0x8000_0040
+BOOT_DEBUG_EXCEPTION_VECTOR = 0xBFC0_0140
+DEBUG_CONTROL_WRITABLE_BITS = 0xFF80_303F
+DEBUG_ANY_BREAK = 1 << 0
+DEBUG_PROGRAM_COUNTER_BREAK = 1 << 1
+DEBUG_DATA_ADDRESS_BREAK = 1 << 2
+DEBUG_DATA_READ_BREAK = 1 << 3
+DEBUG_DATA_WRITE_BREAK = 1 << 4
+DEBUG_ENABLE = 1 << 23
+DEBUG_PROGRAM_COUNTER_ENABLE = 1 << 24
+DEBUG_DATA_ADDRESS_ENABLE = 1 << 25
+DEBUG_DATA_READ_ENABLE = 1 << 26
+DEBUG_DATA_WRITE_ENABLE = 1 << 27
+DEBUG_KERNEL_ENABLE = 1 << 29
+DEBUG_USER_ENABLE = 1 << 30
+DEBUG_TRAP_ENABLE = 1 << 31
 TLB_EXCEPTION_CODES = {EXCEPTION_CODE_TLB_MODIFICATION, EXCEPTION_CODE_TLB_LOAD, EXCEPTION_CODE_TLB_STORE}
 PROCESSOR_ID = 0x0000_0100
 PLAYSTATION_PROCESSOR_ID = 0x0000_0002
@@ -88,12 +109,15 @@ class Coprocessor2:
 
 
 class Trap(Exception):
-    def __init__(self, code: int, bad_address: int | None = None, coprocessor: int = 0, refill: bool = False) -> None:
+    def __init__(
+        self, code: int, bad_address: int | None = None, coprocessor: int = 0, refill: bool = False, debug: bool = False
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.bad_address = bad_address
         self.coprocessor = coprocessor
         self.refill = refill
+        self.debug = debug
 
 
 def signed32(value: int) -> int:
@@ -196,6 +220,12 @@ class Machine:
     branch_delay: bool = False
     branch_taken: bool = False
     target_address: int = 0
+    breakpoint_program_counter: int = 0
+    breakpoint_program_counter_mask: int = 0
+    breakpoint_data_address: int = 0
+    breakpoint_data_address_mask: int = 0
+    debug_control: int = 0
+    breakpoint_hits: int = 0
     exception_coprocessor: int = 0
     exception_program_counter: int = 0
     bad_virtual_address: int = 0
@@ -283,10 +313,12 @@ class Machine:
         self.retired += 1
         self.complete_pending_load()
         self.random_index = FIRST_RANDOM_INDEX if self.random_index == LAST_RANDOM_INDEX else self.random_index - 1
+        self.breakpoint_hits = 0
         try:
             if self.interrupt_requested():
                 self.run_interrupted_command()
                 raise Trap(EXCEPTION_CODE_INTERRUPT)
+            self.check_instruction_breakpoint()
             if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
                 raise Trap(EXCEPTION_CODE_ADDRESS_ERROR_LOAD, bad_address=self.pc)
             physical_address = self.translate(self.pc, store=False)
@@ -298,10 +330,40 @@ class Machine:
         except Trap as trap:
             self.take_exception(trap, in_delay_slot, branch_taken)
             return
+        self.debug_control |= self.breakpoint_hits
         if jump is not None:
             target = jump
             self.previous_branch_taken = True
         self.pc, self.next_pc = self.next_pc, target
+
+    def breakpoints_enabled(self) -> bool:
+        if self.profile is not Profile.PLAYSTATION or not self.debug_control & DEBUG_ENABLE:
+            return False
+        return bool(self.debug_control & (DEBUG_USER_ENABLE if self.user_mode else DEBUG_KERNEL_ENABLE))
+
+    def record_breakpoint(self, hits: int) -> None:
+        self.breakpoint_hits |= hits
+        if self.debug_control & DEBUG_TRAP_ENABLE:
+            raise Trap(EXCEPTION_CODE_BREAKPOINT, debug=True)
+
+    def check_instruction_breakpoint(self) -> None:
+        if (
+            self.breakpoints_enabled()
+            and self.debug_control & DEBUG_PROGRAM_COUNTER_ENABLE
+            and (self.pc ^ self.breakpoint_program_counter) & self.breakpoint_program_counter_mask == 0
+        ):
+            self.record_breakpoint(DEBUG_ANY_BREAK | DEBUG_PROGRAM_COUNTER_BREAK)
+
+    def check_data_breakpoint(self, address: int, store: bool) -> None:
+        if (
+            self.breakpoints_enabled()
+            and self.debug_control & DEBUG_DATA_ADDRESS_ENABLE
+            and self.debug_control & (DEBUG_DATA_WRITE_ENABLE if store else DEBUG_DATA_READ_ENABLE)
+            and (address ^ self.breakpoint_data_address) & self.breakpoint_data_address_mask == 0
+        ):
+            self.record_breakpoint(
+                DEBUG_ANY_BREAK | DEBUG_DATA_ADDRESS_BREAK | (DEBUG_DATA_WRITE_BREAK if store else DEBUG_DATA_READ_BREAK)
+            )
 
     def run_interrupted_command(self) -> None:
         if self.profile is not Profile.PLAYSTATION or not self.cop2_usable:
@@ -332,7 +394,10 @@ class Machine:
             self.entry_high = self.entry_high & 0xFFF | trap.bad_address & 0xFFFF_F000
         self.status = self.status & ~0x3F | (self.status << 2) & 0x3C
         boot = bool(self.status >> 22 & 1)
-        if trap.refill:
+        if trap.debug:
+            self.debug_control |= self.breakpoint_hits
+            vector = BOOT_DEBUG_EXCEPTION_VECTOR if boot else DEBUG_EXCEPTION_VECTOR
+        elif trap.refill:
             vector = BOOT_USER_TLB_MISS_VECTOR if boot else USER_TLB_MISS_VECTOR
         else:
             vector = BOOT_EXCEPTION_VECTOR if boot else GENERAL_EXCEPTION_VECTOR
@@ -348,6 +413,11 @@ class Machine:
             COP0_CONTEXT: self.page_table_base << 21 | self.bad_virtual_page_number << 2,
             COP0_ENTRY_HIGH: self.entry_high,
             COP0_TARGET_ADDRESS: 0 if self.has_tlb else self.target_address,
+            COP0_BREAKPOINT_PROGRAM_COUNTER: self.breakpoint_program_counter,
+            COP0_BREAKPOINT_DATA_ADDRESS: self.breakpoint_data_address,
+            COP0_DEBUG_CONTROL: self.debug_control,
+            COP0_BREAKPOINT_DATA_ADDRESS_MASK: self.breakpoint_data_address_mask,
+            COP0_BREAKPOINT_PROGRAM_COUNTER_MASK: self.breakpoint_program_counter_mask,
             COP0_BAD_VIRTUAL_ADDRESS: self.bad_virtual_address,
             COP0_STATUS: self.status,
             COP0_CAUSE: self.cause,
@@ -363,7 +433,7 @@ class Machine:
         elif register == COP0_EXCEPTION_PROGRAM_COUNTER:
             self.exception_program_counter = value
         elif not self.has_tlb:
-            return
+            self.write_debug_register(register, value)
         elif register == COP0_INDEX:
             self.index = value >> 8 & 63
         elif register == COP0_ENTRY_LOW:
@@ -406,7 +476,20 @@ class Machine:
             raise Trap(EXCEPTION_CODE_TLB_MODIFICATION, bad_address=address)
         return entry_low & 0xFFFF_F000 | address & 0xFFF
 
+    def write_debug_register(self, register: int, value: int) -> None:
+        if register == COP0_BREAKPOINT_PROGRAM_COUNTER:
+            self.breakpoint_program_counter = value
+        elif register == COP0_BREAKPOINT_PROGRAM_COUNTER_MASK:
+            self.breakpoint_program_counter_mask = value
+        elif register == COP0_BREAKPOINT_DATA_ADDRESS:
+            self.breakpoint_data_address = value
+        elif register == COP0_BREAKPOINT_DATA_ADDRESS_MASK:
+            self.breakpoint_data_address_mask = value
+        elif register == COP0_DEBUG_CONTROL:
+            self.debug_control = value & DEBUG_CONTROL_WRITABLE_BITS
+
     def check_data_address(self, address: int, size: int, store: bool) -> None:
+        self.check_data_breakpoint(address, store)
         if address % size or (self.user_mode and address & 0x8000_0000):
             code = EXCEPTION_CODE_ADDRESS_ERROR_STORE if store else EXCEPTION_CODE_ADDRESS_ERROR_LOAD
             raise Trap(code, bad_address=address)

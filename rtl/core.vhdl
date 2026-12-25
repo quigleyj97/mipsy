@@ -302,6 +302,12 @@ architecture rtl of mips_core is
     signal ex_commits: std_ulogic;
     signal ex_exception_taken: std_ulogic;
     signal ex_exception_refill: boolean;
+    signal ex_exception_debug_vector: boolean;
+    signal instruction_breakpoint_trap: std_ulogic;
+    signal data_breakpoint_trap: std_ulogic;
+    signal breakpoint_data_read: std_ulogic;
+    signal breakpoint_data_write: std_ulogic;
+    signal breakpoint_record: std_ulogic;
     signal ex_is_store: boolean;
     signal ex_data_mapped: boolean;
     signal ex_data_tlb_exception: boolean;
@@ -757,6 +763,7 @@ begin
         ex_early_exception <= ex.valid = '1';
         ex_exception_coprocessor <= "00";
         ex_exception_refill <= false;
+        ex_exception_debug_vector <= false;
         ex_exception_instruction_address <= ex.pc;
         ex_exception_in_delay_slot <= ex.in_delay_slot;
         ex_exception_branch_taken <= ex.delay_slot_branch_taken;
@@ -773,6 +780,9 @@ begin
             ex_exception_branch_target <= mem.delay_slot_branch_target;
         elsif interrupt_requested = '1' then
             ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
+        elsif instruction_breakpoint_trap = '1' then
+            ex_exception_code <= EXCEPTION_CODE_BREAKPOINT;
+            ex_exception_debug_vector <= true;
         elsif ex_fetch_address_error then
             ex_exception_code <= EXCEPTION_CODE_ADDRESS_ERROR_LOAD;
             ex_bad_virtual_address_valid <= '1';
@@ -802,6 +812,10 @@ begin
         elsif ex.trap_on_overflow = '1' and ex_alu_overflow = '1' then
             ex_early_exception <= false;
             ex_exception_code <= EXCEPTION_CODE_OVERFLOW;
+        elsif data_breakpoint_trap = '1' then
+            ex_early_exception <= false;
+            ex_exception_code <= EXCEPTION_CODE_BREAKPOINT;
+            ex_exception_debug_vector <= true;
         elsif ex_data_address_error then
             ex_early_exception <= false;
             if is_load(ex.memory_operation) then
@@ -837,10 +851,16 @@ begin
     ex_exception_program_counter <= std_ulogic_vector(unsigned(ex_exception_instruction_address) - 4)
                                         when ex_exception_in_delay_slot = '1' else
                                     ex_exception_instruction_address;
-    exception_vector <= BOOT_USER_TLB_MISS_VECTOR when ex_exception_refill and boot_exception_vectors = '1' else
+    exception_vector <= BOOT_DEBUG_EXCEPTION_VECTOR when ex_exception_debug_vector and boot_exception_vectors = '1' else
+                        DEBUG_EXCEPTION_VECTOR when ex_exception_debug_vector else
+                        BOOT_USER_TLB_MISS_VECTOR when ex_exception_refill and boot_exception_vectors = '1' else
                         USER_TLB_MISS_VECTOR when ex_exception_refill else
                         BOOT_EXCEPTION_VECTOR when boot_exception_vectors = '1' else
                         GENERAL_EXCEPTION_VECTOR;
+
+    breakpoint_data_read <= '1' when ex.valid = '1' and is_load(ex.memory_operation) else '0';
+    breakpoint_data_write <= '1' when ex.valid = '1' and ex_is_store else '0';
+    breakpoint_record <= '1' when ex_commits = '1' or (ex_exception_taken = '1' and ex_exception_debug_vector) else '0';
 
     u_cop0: entity work.mips_cop0
         generic map(PROFILE => PROFILE)
@@ -862,6 +882,13 @@ begin
             exception_tlb_multiple_match => ex_exception_tlb_multiple_match,
             bad_virtual_address_valid => ex_bad_virtual_address_valid,
             bad_virtual_address => ex_bad_virtual_address,
+            breakpoint_instruction_address => ex.pc,
+            breakpoint_data_address => ex_data_address,
+            breakpoint_data_read => breakpoint_data_read,
+            breakpoint_data_write => breakpoint_data_write,
+            breakpoint_record => breakpoint_record,
+            instruction_breakpoint_trap => instruction_breakpoint_trap,
+            data_breakpoint_trap => data_breakpoint_trap,
             hardware_interrupts => hardware_interrupts,
             interrupt_requested => interrupt_requested,
             isolated_load => ex_isolated_load,

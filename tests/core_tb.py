@@ -19,7 +19,24 @@ from core_vectors import (
     muldiv_vectors,
 )
 from mips_asm import assemble
-from mips_iss import Coprocessor2, Machine, Memory, Profile
+from mips_iss import (
+    DEBUG_ANY_BREAK,
+    DEBUG_DATA_ADDRESS_BREAK,
+    DEBUG_DATA_ADDRESS_ENABLE,
+    DEBUG_DATA_READ_BREAK,
+    DEBUG_DATA_READ_ENABLE,
+    DEBUG_DATA_WRITE_BREAK,
+    DEBUG_DATA_WRITE_ENABLE,
+    DEBUG_ENABLE,
+    DEBUG_KERNEL_ENABLE,
+    DEBUG_PROGRAM_COUNTER_BREAK,
+    DEBUG_PROGRAM_COUNTER_ENABLE,
+    DEBUG_TRAP_ENABLE,
+    Coprocessor2,
+    Machine,
+    Memory,
+    Profile,
+)
 
 if TYPE_CHECKING:
     from stubs.mips_core import MipsCore as DUT
@@ -46,6 +63,7 @@ HI_DUMP = 0x70B0
 LO_DUMP = 0x70B4
 HALT_ADDRESS = 0x7FFC
 REFILL_COUNT = 0x7FF0
+DEBUG_LOG = 0x7F00
 BUS_ERROR_REGIONS = (range(0x0800_0000, 0x0C00_0000),) + (() if HAS_TLB else (range(0xFFFF_C000, 0xFFFF_D000),))
 KSEG1_CODE = range(0x1FC0_0000, 0x1FC0_2000)
 WIRED_MAPPINGS = {
@@ -71,6 +89,17 @@ USER_TLB_MISS_HANDLER = f"""
     nop
     addiu $k0, $k0, 1
     sw $k0, {REFILL_COUNT}($0)
+    j general_exception
+    nop
+"""
+
+DEBUG_HANDLER = f"""
+    lw $k0, {DEBUG_LOG}($0)
+    mfc0 $k1, $7
+    addiu $k0, $k0, 4
+    sw $k0, {DEBUG_LOG}($0)
+    sw $k1, {DEBUG_LOG}($k0)
+    mtc0 $0, $7
     j general_exception
     nop
 """
@@ -141,7 +170,9 @@ resume_interrupted:
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
     f"mfc0 $t0, ${cop0_register}\nnop\nsw $t0, {COP0_DUMP + 4 * index}($0)"
-    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (6, 8, 12, 13, 14, 15))
+    for index, cop0_register in enumerate(
+        (0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15)
+    )
 ) + f"""
 mfhi $t0
 sw $t0, {HI_DUMP}($0)
@@ -178,6 +209,8 @@ def boot_source(code_base: int, mappings: Mappings) -> str:
     nop
     .org {RESET_VECTOR + 0x100}
     {USER_TLB_MISS_HANDLER}
+    .org {RESET_VECTOR + 0x140}
+    {DEBUG_HANDLER}
     .org {RESET_VECTOR + 0x180}
     {EXCEPTION_HANDLER}
 boot:
@@ -1668,6 +1701,73 @@ async def delay_slot_exceptions_record_branch(dut: DUT) -> None:
         1 << 31 | 12 << 2,
         0 if HAS_TLB else dumped_register(memory, 21),
         1 << 31 | CAUSE_BRANCH_TAKEN | 7 << 2,
+    ]
+
+
+@cocotb.test(skip=HAS_TLB)
+async def debug_breakpoints(dut: DUT) -> None:
+    program_counter_trap = DEBUG_ENABLE | DEBUG_PROGRAM_COUNTER_ENABLE | DEBUG_KERNEL_ENABLE | DEBUG_TRAP_ENABLE
+    read_trap = DEBUG_ENABLE | DEBUG_DATA_ADDRESS_ENABLE | DEBUG_DATA_READ_ENABLE | DEBUG_KERNEL_ENABLE | DEBUG_TRAP_ENABLE
+    write_record = DEBUG_ENABLE | DEBUG_DATA_ADDRESS_ENABLE | DEBUG_DATA_WRITE_ENABLE | DEBUG_KERNEL_ENABLE
+    memory = build_memory(f"""
+        la $s5, program_counter_break
+        la $s6, data_break
+        mtc0 $s5, $3
+        li $t2, -1
+        mtc0 $t2, $11
+        li $t3, {program_counter_trap}
+        mtc0 $t3, $7
+    program_counter_break:
+        addiu $s0, $s0, 1
+        addiu $s1, $s1, 1
+        li $t2, 0x4000
+        mtc0 $t2, $5
+        li $t2, -4
+        mtc0 $t2, $9
+        li $t3, {read_trap}
+        mtc0 $t3, $7
+        sw $t3, 0x4000($0)
+    data_break:
+        lw $s2, 0x4000($0)
+        li $t3, {write_record}
+        mtc0 $t3, $7
+        sw $t3, 0x4000($0)
+        mfc0 $s3, $7
+        mtc0 $0, $7
+        mtc0 $0, $12
+        la $t1, boot_vectors_off
+        mtc0 $t1, $3
+        li $t3, {program_counter_trap}
+        mtc0 $t3, $7
+    boot_vectors_off:
+        addiu $s4, $s4, 1
+        li $t4, 0x00400000
+        mtc0 $t4, $12
+        nop
+    """, {})
+    memory.load_words(0x40, assemble("""
+        mtc0 $0, $7
+        addiu $s7, $s7, 1
+        mfc0 $k0, $14
+        nop
+        addiu $k0, $k0, 4
+        jr $k0
+        rfe
+    """, 0x8000_0040))
+    await compare_with_reference(dut, memory)
+    log = exception_log(memory)
+    assert [entry["cause"] for entry in log] == [9 << 2, 9 << 2]
+    assert [entry["exception_program_counter"] for entry in log] == [
+        dumped_register(memory, 21), dumped_register(memory, 22)
+    ]
+    assert memory.read(DEBUG_LOG, 4) == 8
+    assert [memory.read(DEBUG_LOG + 4 * entry, 4) for entry in (1, 2)] == [
+        program_counter_trap | DEBUG_ANY_BREAK | DEBUG_PROGRAM_COUNTER_BREAK,
+        read_trap | DEBUG_ANY_BREAK | DEBUG_DATA_ADDRESS_BREAK | DEBUG_DATA_READ_BREAK,
+    ]
+    assert memory.read(0x4000, 4) == write_record
+    assert [dumped_register(memory, register) for register in (16, 17, 18, 19, 20, 23)] == [
+        0, 1, 0, write_record | DEBUG_ANY_BREAK | DEBUG_DATA_ADDRESS_BREAK | DEBUG_DATA_WRITE_BREAK, 0, 1
     ]
 
 

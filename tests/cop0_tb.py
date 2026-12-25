@@ -16,10 +16,16 @@ else:
 OP = read_constants("COP0", "cop0_operation_t")
 INDEX, RANDOM, ENTRYLO, CONTEXT, BADVA, ENTRYHI, STATUS, CAUSE, EPC, PRID = 0, 1, 2, 4, 8, 10, 12, 13, 14, 15
 TARGET_ADDRESS = 6
+BREAKPOINT_PROGRAM_COUNTER, BREAKPOINT_DATA_ADDRESS, DEBUG_CONTROL = 3, 5, 7
+BREAKPOINT_DATA_ADDRESS_MASK, BREAKPOINT_PROGRAM_COUNTER_MASK = 9, 11
+DEBUG_ENABLE, PROGRAM_COUNTER_ENABLE, DATA_ADDRESS_ENABLE = 1 << 23, 1 << 24, 1 << 25
+DATA_READ_ENABLE, DATA_WRITE_ENABLE, KERNEL_ENABLE, USER_ENABLE, TRAP_ENABLE = 1 << 26, 1 << 27, 1 << 29, 1 << 30, 1 << 31
+ANY_BREAK, PROGRAM_COUNTER_BREAK, DATA_ADDRESS_BREAK, DATA_READ_BREAK, DATA_WRITE_BREAK = 1, 2, 4, 8, 16
 BEV = 1 << 22
 HAS_TLB = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value)) is Profile.R2000
 PROCESSOR_ID = 0x100 if HAS_TLB else 0x2
 HAS_BRANCH_TARGET = not HAS_TLB
+HAS_DEBUG_REGISTERS = not HAS_TLB
 
 
 async def tick(dut: DUT) -> None:
@@ -45,6 +51,11 @@ async def reset(dut: DUT) -> None:
     dut.exception_tlb_multiple_match.value = 0
     dut.bad_virtual_address_valid.value = 0
     dut.bad_virtual_address.value = 0
+    dut.breakpoint_instruction_address.value = 0
+    dut.breakpoint_data_address.value = 0
+    dut.breakpoint_data_read.value = 0
+    dut.breakpoint_data_write.value = 0
+    dut.breakpoint_record.value = 0
     dut.hardware_interrupts.value = 0
     dut.isolated_load.value = 0
     dut.tlb_read_entry_high.value = 0
@@ -85,6 +96,12 @@ async def reset_and_write_masks(dut: DUT) -> None:
         (INDEX, 0x3F00), (ENTRYLO, 0xFFFF_FF00), (CONTEXT, 0xFFE0_0000),
         (BADVA, 0), (ENTRYHI, 0xFFFF_FFC0), (STATUS, 0xF04F_FF3F),
         (CAUSE, 0x300), (EPC, 0xFFFF_FFFF), (PRID, PROCESSOR_ID),
+        (BREAKPOINT_PROGRAM_COUNTER, 0xFFFF_FFFF if HAS_DEBUG_REGISTERS else 0),
+        (BREAKPOINT_DATA_ADDRESS, 0xFFFF_FFFF if HAS_DEBUG_REGISTERS else 0),
+        (DEBUG_CONTROL, 0xFF80_303F if HAS_DEBUG_REGISTERS else 0),
+        (BREAKPOINT_DATA_ADDRESS_MASK, 0xFFFF_FFFF if HAS_DEBUG_REGISTERS else 0),
+        (BREAKPOINT_PROGRAM_COUNTER_MASK, 0xFFFF_FFFF if HAS_DEBUG_REGISTERS else 0),
+        (TARGET_ADDRESS, 0),
     ):
         await issue(dut, "MTC0", reg, 0xFFFF_FFFF)
         await check(dut, reg, expected if HAS_TLB or reg not in TLB_REGISTERS else 0)
@@ -172,6 +189,77 @@ async def branch_taken_and_target(dut: DUT) -> None:
         await check(dut, TARGET_ADDRESS, target_address)
     await issue(dut, "MTC0", TARGET_ADDRESS, 0x1234_5678)
     await check(dut, TARGET_ADDRESS, first_target)
+
+
+async def check_traps(dut: DUT, instruction: int, data: int) -> None:
+    await Timer(1, unit="ns")
+    got = int(dut.instruction_breakpoint_trap.value), int(dut.data_breakpoint_trap.value)
+    assert got == (instruction, data), f"breakpoint traps got {got}, expected {(instruction, data)}"
+
+
+@cocotb.test(skip=not HAS_DEBUG_REGISTERS)
+async def breakpoints(dut: DUT) -> None:
+    await reset(dut)
+    await issue(dut, "MTC0", BREAKPOINT_PROGRAM_COUNTER, 0x8000_1000)
+    await issue(dut, "MTC0", BREAKPOINT_PROGRAM_COUNTER_MASK, 0xFFFF_FFF0)
+    await issue(dut, "MTC0", BREAKPOINT_DATA_ADDRESS, 0x0000_4000)
+    await issue(dut, "MTC0", BREAKPOINT_DATA_ADDRESS_MASK, 0xFFFF_FF00)
+    dut.breakpoint_instruction_address.value = 0x8000_100C
+    dut.breakpoint_data_address.value = 0x0000_40FF
+    dut.breakpoint_data_read.value = 1
+    await check_traps(dut, 0, 0)
+
+    everything = (DEBUG_ENABLE | PROGRAM_COUNTER_ENABLE | DATA_ADDRESS_ENABLE | DATA_READ_ENABLE
+                  | DATA_WRITE_ENABLE | KERNEL_ENABLE | TRAP_ENABLE)
+    await issue(dut, "MTC0", DEBUG_CONTROL, everything)
+    await check_traps(dut, 1, 1)
+    for disabled in (DEBUG_ENABLE, KERNEL_ENABLE):
+        await issue(dut, "MTC0", DEBUG_CONTROL, everything & ~disabled)
+        await check_traps(dut, 0, 0)
+    for disabled, traps in ((PROGRAM_COUNTER_ENABLE, (0, 1)), (DATA_ADDRESS_ENABLE, (1, 0)),
+                            (DATA_READ_ENABLE, (1, 0)), (TRAP_ENABLE, (0, 0))):
+        await issue(dut, "MTC0", DEBUG_CONTROL, everything & ~disabled)
+        await check_traps(dut, *traps)
+
+    await issue(dut, "MTC0", DEBUG_CONTROL, everything)
+    await issue(dut, "MTC0", STATUS, BEV | 2)
+    await check_traps(dut, 0, 0)
+    await issue(dut, "MTC0", DEBUG_CONTROL, everything | USER_ENABLE)
+    await check_traps(dut, 1, 1)
+    await issue(dut, "MTC0", STATUS, BEV)
+
+    dut.breakpoint_instruction_address.value = 0x8000_1010
+    dut.breakpoint_data_address.value = 0x0000_4100
+    await check_traps(dut, 0, 0)
+    dut.breakpoint_data_address.value = 0x0000_4000
+    dut.breakpoint_data_read.value = 0
+    await check_traps(dut, 0, 0)
+    dut.breakpoint_data_write.value = 1
+    await check_traps(dut, 0, 1)
+    await issue(dut, "MTC0", DEBUG_CONTROL, everything & ~DATA_WRITE_ENABLE)
+    await check_traps(dut, 0, 0)
+
+    record_only = everything & ~TRAP_ENABLE
+    await issue(dut, "MTC0", DEBUG_CONTROL, record_only)
+    await tick(dut)
+    await check(dut, DEBUG_CONTROL, record_only)
+    dut.breakpoint_record.value = 1
+    await tick(dut)
+    await check(dut, DEBUG_CONTROL, record_only | ANY_BREAK | DATA_ADDRESS_BREAK | DATA_WRITE_BREAK)
+    dut.breakpoint_instruction_address.value = 0x8000_1000
+    dut.breakpoint_data_write.value = 0
+    dut.breakpoint_data_read.value = 1
+    await tick(dut)
+    dut.breakpoint_record.value = 0
+    await check(dut, DEBUG_CONTROL, record_only | 0x1F)
+    await issue(dut, "MTC0", DEBUG_CONTROL, everything)
+    await check_traps(dut, 1, 1)
+    dut.breakpoint_record.value = 1
+    await tick(dut)
+    dut.breakpoint_record.value = 0
+    await check(dut, DEBUG_CONTROL, everything | ANY_BREAK | PROGRAM_COUNTER_BREAK)
+    await issue(dut, "MTC0", DEBUG_CONTROL, 0)
+    await check(dut, DEBUG_CONTROL, 0)
 
 
 @cocotb.test()

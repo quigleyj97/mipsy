@@ -118,22 +118,29 @@ package mipsy_pkg is
   constant EXCEPTION_CODE_OVERFLOW             : exception_code_t := "01100";
 
   subtype cop0_register_t is std_ulogic_vector(4 downto 0);
-  constant COP0_REGISTER_INDEX                     : cop0_register_t := "00000";
-  constant COP0_REGISTER_RANDOM                    : cop0_register_t := "00001";
-  constant COP0_REGISTER_ENTRY_LOW                 : cop0_register_t := "00010";
-  constant COP0_REGISTER_CONTEXT                   : cop0_register_t := "00100";
-  constant COP0_REGISTER_TARGET_ADDRESS            : cop0_register_t := "00110";
-  constant COP0_REGISTER_BAD_VIRTUAL_ADDRESS       : cop0_register_t := "01000";
-  constant COP0_REGISTER_ENTRY_HIGH                : cop0_register_t := "01010";
-  constant COP0_REGISTER_STATUS                    : cop0_register_t := "01100";
-  constant COP0_REGISTER_CAUSE                     : cop0_register_t := "01101";
-  constant COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER : cop0_register_t := "01110";
-  constant COP0_REGISTER_PROCESSOR_ID              : cop0_register_t := "01111";
+  constant COP0_REGISTER_INDEX                           : cop0_register_t := "00000";
+  constant COP0_REGISTER_RANDOM                          : cop0_register_t := "00001";
+  constant COP0_REGISTER_ENTRY_LOW                       : cop0_register_t := "00010";
+  constant COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER      : cop0_register_t := "00011";
+  constant COP0_REGISTER_CONTEXT                         : cop0_register_t := "00100";
+  constant COP0_REGISTER_BREAKPOINT_DATA_ADDRESS         : cop0_register_t := "00101";
+  constant COP0_REGISTER_TARGET_ADDRESS                  : cop0_register_t := "00110";
+  constant COP0_REGISTER_DEBUG_CONTROL                   : cop0_register_t := "00111";
+  constant COP0_REGISTER_BAD_VIRTUAL_ADDRESS             : cop0_register_t := "01000";
+  constant COP0_REGISTER_BREAKPOINT_DATA_ADDRESS_MASK    : cop0_register_t := "01001";
+  constant COP0_REGISTER_ENTRY_HIGH                      : cop0_register_t := "01010";
+  constant COP0_REGISTER_BREAKPOINT_PROGRAM_COUNTER_MASK : cop0_register_t := "01011";
+  constant COP0_REGISTER_STATUS                          : cop0_register_t := "01100";
+  constant COP0_REGISTER_CAUSE                           : cop0_register_t := "01101";
+  constant COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER       : cop0_register_t := "01110";
+  constant COP0_REGISTER_PROCESSOR_ID                    : cop0_register_t := "01111";
 
   constant GENERAL_EXCEPTION_VECTOR : std_ulogic_vector(31 downto 0) := x"80000080";
   constant BOOT_EXCEPTION_VECTOR    : std_ulogic_vector(31 downto 0) := x"BFC00180";
   constant USER_TLB_MISS_VECTOR      : std_ulogic_vector(31 downto 0) := x"80000000";
   constant BOOT_USER_TLB_MISS_VECTOR : std_ulogic_vector(31 downto 0) := x"BFC00100";
+  constant DEBUG_EXCEPTION_VECTOR      : std_ulogic_vector(31 downto 0) := x"80000040";
+  constant BOOT_DEBUG_EXCEPTION_VECTOR : std_ulogic_vector(31 downto 0) := x"BFC00140";
   constant PROCESSOR_ID             : std_ulogic_vector(31 downto 0) := x"00000100";
   constant PLAYSTATION_PROCESSOR_ID : std_ulogic_vector(31 downto 0) := x"00000002";
 
