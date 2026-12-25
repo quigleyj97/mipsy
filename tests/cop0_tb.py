@@ -15,9 +15,11 @@ else:
 
 OP = read_constants("COP0", "cop0_operation_t")
 INDEX, RANDOM, ENTRYLO, CONTEXT, BADVA, ENTRYHI, STATUS, CAUSE, EPC, PRID = 0, 1, 2, 4, 8, 10, 12, 13, 14, 15
+TARGET_ADDRESS = 6
 BEV = 1 << 22
 HAS_TLB = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value)) is Profile.R2000
 PROCESSOR_ID = 0x100 if HAS_TLB else 0x2
+HAS_BRANCH_TARGET = not HAS_TLB
 
 
 async def tick(dut: DUT) -> None:
@@ -36,6 +38,8 @@ async def reset(dut: DUT) -> None:
     dut.exception_taken.value = 0
     dut.exception_code.value = 0
     dut.exception_in_delay_slot.value = 0
+    dut.exception_branch_taken.value = 0
+    dut.exception_branch_target.value = 0
     dut.exception_coprocessor.value = 0
     dut.exception_program_counter.value = 0
     dut.exception_tlb_multiple_match.value = 0
@@ -147,6 +151,27 @@ async def nested_exceptions_and_priority(dut: DUT) -> None:
     await check(dut, STATUS, 0x3C)
     await issue(dut, "RFE")
     await check(dut, STATUS, 0x3F)
+
+
+@cocotb.test()
+async def branch_taken_and_target(dut: DUT) -> None:
+    await reset(dut)
+    first_target = 0x8000_2000 if HAS_BRANCH_TARGET else 0
+    for in_delay_slot, taken, target, cause, target_address in (
+        (1, 1, 0x8000_2000, 0xC000_0000 if HAS_BRANCH_TARGET else 0x8000_0000, first_target),
+        (1, 0, 0x8000_3000, 0x8000_0000, first_target),
+        (0, 1, 0x8000_4000, 0, first_target),
+    ):
+        dut.exception_in_delay_slot.value = in_delay_slot
+        dut.exception_branch_taken.value = taken
+        dut.exception_branch_target.value = target
+        dut.exception_taken.value = 1
+        await tick(dut)
+        dut.exception_taken.value = 0
+        await check(dut, CAUSE, cause)
+        await check(dut, TARGET_ADDRESS, target_address)
+    await issue(dut, "MTC0", TARGET_ADDRESS, 0x1234_5678)
+    await check(dut, TARGET_ADDRESS, first_target)
 
 
 @cocotb.test()

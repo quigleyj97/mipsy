@@ -68,6 +68,8 @@ architecture rtl of mips_core is
         memory_operation: memory_operation_t;
         muldiv_operation: muldiv_operation_t;
         in_delay_slot: std_ulogic;
+        delay_slot_branch_taken: std_ulogic;
+        delay_slot_branch_target: word_t;
         fetch_tlb_exception: std_ulogic;
         fetch_tlb_refill: std_ulogic;
         fetch_tlb_multiple_match: std_ulogic;
@@ -103,6 +105,8 @@ architecture rtl of mips_core is
         memory_operation => MEMORY_NONE,
         muldiv_operation => MULDIV_NONE,
         in_delay_slot => '0',
+        delay_slot_branch_taken => '0',
+        delay_slot_branch_target => (others => '0'),
         fetch_tlb_exception => '0',
         fetch_tlb_refill => '0',
         fetch_tlb_multiple_match => '0',
@@ -121,6 +125,8 @@ architecture rtl of mips_core is
         valid: std_ulogic;
         pc: word_t;
         in_delay_slot: std_ulogic;
+        delay_slot_branch_taken: std_ulogic;
+        delay_slot_branch_target: word_t;
         isolation_blocks_data_bus: std_ulogic;
         write_register: register_address_t;
         execute_result: word_t;
@@ -134,6 +140,8 @@ architecture rtl of mips_core is
         valid => '0',
         pc => (others => '0'),
         in_delay_slot => '0',
+        delay_slot_branch_taken => '0',
+        delay_slot_branch_target => (others => '0'),
         isolation_blocks_data_bus => '0',
         write_register => (others => '0'),
         execute_result => (others => '0'),
@@ -200,6 +208,8 @@ architecture rtl of mips_core is
     signal id_pc: word_t;
     signal id_instruction: word_t;
     signal id_in_delay_slot: std_ulogic;
+    signal id_delay_slot_branch_taken: std_ulogic;
+    signal id_delay_slot_branch_target: word_t;
     signal id_fetch_tlb_exception: std_ulogic;
     signal id_fetch_tlb_refill: std_ulogic;
     signal id_fetch_tlb_multiple_match: std_ulogic;
@@ -284,6 +294,8 @@ architecture rtl of mips_core is
     signal ex_bad_virtual_address: word_t;
     signal ex_exception_instruction_address: word_t;
     signal ex_exception_in_delay_slot: std_ulogic;
+    signal ex_exception_branch_taken: std_ulogic;
+    signal ex_exception_branch_target: word_t;
     signal ex_exception_program_counter: word_t;
     signal ex_exception_tlb_multiple_match: std_ulogic;
     signal ex_isolated_load: std_ulogic;
@@ -491,6 +503,7 @@ begin
             if reset = '1' or (ex_exception and not pipeline_hold) then
                 id_valid <= '0';
                 id_in_delay_slot <= '0';
+                id_delay_slot_branch_taken <= '0';
                 id_fetch_tlb_exception <= '0';
                 id_fetch_tlb_refill <= '0';
                 id_fetch_tlb_multiple_match <= '0';
@@ -498,6 +511,8 @@ begin
             elsif not pipeline_hold and not id_stall then
                 id_valid <= '1';
                 id_in_delay_slot <= id_valid and id_is_control_transfer;
+                id_delay_slot_branch_taken <= '1' when id_redirect else '0';
+                id_delay_slot_branch_target <= id_target;
                 id_fetch_tlb_exception <= fetch_tlb_exception;
                 id_fetch_tlb_refill <= fetch_tlb_refill;
                 id_fetch_tlb_multiple_match <= fetch_tlb_multiple_match;
@@ -647,6 +662,8 @@ begin
                     memory_operation => id_memory_operation,
                     muldiv_operation => id_muldiv_operation,
                     in_delay_slot => id_in_delay_slot,
+                    delay_slot_branch_taken => id_delay_slot_branch_taken,
+                    delay_slot_branch_target => id_delay_slot_branch_target,
                     fetch_tlb_exception => id_fetch_tlb_exception,
                     fetch_tlb_refill => id_fetch_tlb_refill,
                     fetch_tlb_multiple_match => id_fetch_tlb_multiple_match,
@@ -742,6 +759,8 @@ begin
         ex_exception_refill <= false;
         ex_exception_instruction_address <= ex.pc;
         ex_exception_in_delay_slot <= ex.in_delay_slot;
+        ex_exception_branch_taken <= ex.delay_slot_branch_taken;
+        ex_exception_branch_target <= ex.delay_slot_branch_target;
         ex_exception_tlb_multiple_match <= '0';
         ex_bad_virtual_address_valid <= '0';
         ex_bad_virtual_address <= ex_data_address;
@@ -750,6 +769,8 @@ begin
             ex_exception_code <= EXCEPTION_CODE_DATA_BUS_ERROR;
             ex_exception_instruction_address <= mem.pc;
             ex_exception_in_delay_slot <= mem.in_delay_slot;
+            ex_exception_branch_taken <= mem.delay_slot_branch_taken;
+            ex_exception_branch_target <= mem.delay_slot_branch_target;
         elsif interrupt_requested = '1' then
             ex_exception_code <= EXCEPTION_CODE_INTERRUPT;
         elsif ex_fetch_address_error then
@@ -834,6 +855,8 @@ begin
             exception_taken => ex_exception_taken,
             exception_code => ex_exception_code,
             exception_in_delay_slot => ex_exception_in_delay_slot,
+            exception_branch_taken => ex_exception_branch_taken,
+            exception_branch_target => ex_exception_branch_target,
             exception_coprocessor => ex_exception_coprocessor,
             exception_program_counter => ex_exception_program_counter,
             exception_tlb_multiple_match => ex_exception_tlb_multiple_match,
@@ -954,6 +977,8 @@ begin
                     valid => '1',
                     pc => ex.pc,
                     in_delay_slot => ex.in_delay_slot,
+                    delay_slot_branch_taken => ex.delay_slot_branch_taken,
+                    delay_slot_branch_target => ex.delay_slot_branch_target,
                     isolation_blocks_data_bus => isolation_blocks_data_bus,
                     write_register => ex.write_register,
                     execute_result => ex_execute_result,

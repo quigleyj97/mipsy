@@ -19,6 +19,8 @@ entity mips_cop0 is
         exception_taken: in std_ulogic;
         exception_code: in exception_code_t;
         exception_in_delay_slot: in std_ulogic;
+        exception_branch_taken: in std_ulogic;
+        exception_branch_target: in std_ulogic_vector(31 downto 0);
         exception_coprocessor: in std_ulogic_vector(1 downto 0);
         exception_program_counter: in std_ulogic_vector(31 downto 0);
         exception_tlb_multiple_match: in std_ulogic;
@@ -49,6 +51,7 @@ end entity;
 
 architecture rtl of mips_cop0 is
     constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
+    constant HAS_BRANCH_TARGET: boolean := PROFILE = PROFILE_PLAYSTATION;
     constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F04FFF3F";
     constant STATUS_AT_RESET: std_ulogic_vector(31 downto 0) := x"00400000";
     constant STATUS_CACHE_ISOLATED: natural := 16;
@@ -63,6 +66,8 @@ architecture rtl of mips_cop0 is
     signal software_interrupts: std_ulogic_vector(1 downto 0);
     signal cause_exception_code: exception_code_t;
     signal cause_branch_delay: std_ulogic;
+    signal cause_branch_taken: std_ulogic;
+    signal target_address_register: std_ulogic_vector(31 downto 0);
     signal cause_coprocessor: std_ulogic_vector(1 downto 0);
     signal exception_program_counter_register: std_ulogic_vector(31 downto 0);
     signal bad_virtual_address_register: std_ulogic_vector(31 downto 0);
@@ -87,7 +92,7 @@ begin
 
     pending_interrupts <= hardware_interrupts & software_interrupts;
 
-    cause_register <= cause_branch_delay & '0' & cause_coprocessor & x"000"
+    cause_register <= cause_branch_delay & cause_branch_taken & cause_coprocessor & x"000"
                       & pending_interrupts & '0' & cause_exception_code & "00";
 
     with register_address select read_data <=
@@ -96,6 +101,7 @@ begin
         entry_low_register when COP0_REGISTER_ENTRY_LOW,
         page_table_base & bad_virtual_page_number & "00" when COP0_REGISTER_CONTEXT,
         entry_high_register when COP0_REGISTER_ENTRY_HIGH,
+        target_address_register when COP0_REGISTER_TARGET_ADDRESS,
         bad_virtual_address_register when COP0_REGISTER_BAD_VIRTUAL_ADDRESS,
         status_register when COP0_REGISTER_STATUS,
         cause_register when COP0_REGISTER_CAUSE,
@@ -201,6 +207,8 @@ begin
                 software_interrupts <= "00";
                 cause_exception_code <= (others => '0');
                 cause_branch_delay <= '0';
+                cause_branch_taken <= '0';
+                target_address_register <= (others => '0');
                 cause_coprocessor <= "00";
                 exception_program_counter_register <= (others => '0');
                 bad_virtual_address_register <= (others => '0');
@@ -211,6 +219,12 @@ begin
                 end if;
                 cause_exception_code <= exception_code;
                 cause_branch_delay <= exception_in_delay_slot;
+                if HAS_BRANCH_TARGET then
+                    cause_branch_taken <= exception_in_delay_slot and exception_branch_taken;
+                    if exception_in_delay_slot = '1' and exception_branch_taken = '1' then
+                        target_address_register <= exception_branch_target;
+                    end if;
+                end if;
                 cause_coprocessor <= exception_coprocessor;
                 exception_program_counter_register <= exception_program_counter;
                 if bad_virtual_address_valid = '1' then

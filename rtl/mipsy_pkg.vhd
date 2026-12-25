@@ -122,6 +122,7 @@ package mipsy_pkg is
   constant COP0_REGISTER_RANDOM                    : cop0_register_t := "00001";
   constant COP0_REGISTER_ENTRY_LOW                 : cop0_register_t := "00010";
   constant COP0_REGISTER_CONTEXT                   : cop0_register_t := "00100";
+  constant COP0_REGISTER_TARGET_ADDRESS            : cop0_register_t := "00110";
   constant COP0_REGISTER_BAD_VIRTUAL_ADDRESS       : cop0_register_t := "01000";
   constant COP0_REGISTER_ENTRY_HIGH                : cop0_register_t := "01010";
   constant COP0_REGISTER_STATUS                    : cop0_register_t := "01100";

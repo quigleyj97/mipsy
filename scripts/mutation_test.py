@@ -127,6 +127,20 @@ MUTATIONS = (
     Mutation("R2000 isolated access forwarded", "core", "isolated_cache", "core",
              "isolation_blocks_data_bus <= '0' when FORWARDS_ISOLATED_ACCESSES else cache_isolated;",
              "isolation_blocks_data_bus <= '0';"),
+    Mutation("BT set outside delay slot", "cop0_playstation", "branch_taken_and_target", "cop0",
+             "cause_branch_taken <= exception_in_delay_slot and exception_branch_taken;",
+             "cause_branch_taken <= exception_branch_taken;"),
+    Mutation("TAR written for untaken branch", "cop0_playstation", "branch_taken_and_target", "cop0",
+             "if exception_in_delay_slot = '1' and exception_branch_taken = '1' then",
+             "if exception_in_delay_slot = '1' then"),
+    Mutation("untaken branch recorded as taken", "core_playstation", "delay_slot_exceptions_record_branch", "core",
+             "id_delay_slot_branch_taken <= '1' when id_redirect else '0';",
+             "id_delay_slot_branch_taken <= id_valid and id_is_control_transfer;"),
+    Mutation("TAR holds delay slot address", "core_playstation", "delay_slot_exceptions_record_branch", "core",
+             "id_delay_slot_branch_target <= id_target;", "id_delay_slot_branch_target <= pc;"),
+    Mutation("bus error branch taken from execute", "core_playstation", "delay_slot_exceptions_record_branch", "core",
+             "ex_exception_branch_taken <= mem.delay_slot_branch_taken;",
+             "ex_exception_branch_taken <= ex.delay_slot_branch_taken;"),
 )
 
 TESTBENCHES = {

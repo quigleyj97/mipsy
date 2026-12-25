@@ -35,6 +35,7 @@ HAS_TLB = PROFILE is Profile.R2000
 HAS_COP2 = PROFILE is Profile.PLAYSTATION
 LOAD_DELAY = PROFILE is Profile.PLAYSTATION
 FORWARDS_ISOLATED_ACCESSES = PROFILE is Profile.PLAYSTATION
+CAUSE_BRANCH_TAKEN = 1 << 30 if PROFILE is Profile.PLAYSTATION else 0
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -140,7 +141,7 @@ resume_interrupted:
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
     f"mfc0 $t0, ${cop0_register}\nnop\nsw $t0, {COP0_DUMP + 4 * index}($0)"
-    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (8, 12, 13, 14, 15))
+    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (6, 8, 12, 13, 14, 15))
 ) + f"""
 mfhi $t0
 sw $t0, {HI_DUMP}($0)
@@ -868,6 +869,8 @@ async def precise_exceptions(dut: DUT) -> None:
             if address is not None:
                 badva = address
             cause = (code << 2) | (0x8000_0000 if branch else 0) | (2 << 28 if code == 11 else 0)
+            if branch.startswith(("beq", "j")):
+                cause |= CAUSE_BRANCH_TAKEN
             expected.append({
                 "cause": cause, "exception_program_counter": epc,
                 "bad_virtual_address": badva, "status": bev | 0x34,
@@ -1634,6 +1637,41 @@ async def isolated_accesses_still_check_addresses(dut: DUT) -> None:
 
 
 @cocotb.test()
+async def delay_slot_exceptions_record_branch(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $t0, 0x7fffffff
+        la $s2, first_target
+        beq $0, $0, first_target
+        add $t1, $t0, $t0
+    first_target:
+        mfc0 $s0, $6
+        mfc0 $s1, $13
+        bne $0, $0, never_taken
+        add $t1, $t0, $t0
+    never_taken:
+        mfc0 $s3, $6
+        mfc0 $s4, $13
+        la $s5, bus_error_target
+        lui $t3, 0x8800
+        j bus_error_target
+        lw $t4, 0($t3)
+    bus_error_target:
+        mfc0 $s6, $6
+        mfc0 $s7, $13
+        nop
+    """)
+    first_target = 0 if HAS_TLB else dumped_register(memory, 18)
+    assert [dumped_register(memory, register) for register in (16, 17, 19, 20, 22, 23)] == [
+        first_target,
+        1 << 31 | CAUSE_BRANCH_TAKEN | 12 << 2,
+        first_target,
+        1 << 31 | 12 << 2,
+        0 if HAS_TLB else dumped_register(memory, 21),
+        1 << 31 | CAUSE_BRANCH_TAKEN | 7 << 2,
+    ]
+
+
+@cocotb.test()
 async def status_diagnostic_bits(dut: DUT) -> None:
     memory = await check_program(dut, """
         li $s0, 0x0ffe0000
@@ -1710,7 +1748,7 @@ async def data_bus_error_cancels_branch_target(dut: DUT) -> None:
         mflo $t2
     """)
     log = exception_log(memory)
-    assert [entry["cause"] for entry in log] == [0x8000_0000 | 7 << 2]
+    assert [entry["cause"] for entry in log] == [0x8000_0000 | CAUSE_BRANCH_TAKEN | 7 << 2]
     assert dumped_register(memory, 10) == 15
 
 

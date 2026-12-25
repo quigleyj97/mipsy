@@ -24,6 +24,7 @@ COP0_INDEX = 0
 COP0_RANDOM = 1
 COP0_ENTRY_LOW = 2
 COP0_CONTEXT = 4
+COP0_TARGET_ADDRESS = 6
 COP0_BAD_VIRTUAL_ADDRESS = 8
 COP0_ENTRY_HIGH = 10
 COP0_STATUS = 12
@@ -193,10 +194,13 @@ class Machine:
     software_interrupts: int = 0
     exception_code: int = 0
     branch_delay: bool = False
+    branch_taken: bool = False
+    target_address: int = 0
     exception_coprocessor: int = 0
     exception_program_counter: int = 0
     bad_virtual_address: int = 0
     previous_was_control_transfer: bool = False
+    previous_branch_taken: bool = False
     exceptions_taken: int = 0
     index: int = 0
     probe_failure: bool = False
@@ -262,6 +266,7 @@ class Machine:
     def cause(self) -> int:
         return (
             int(self.branch_delay) << 31
+            | int(self.branch_taken) << 30
             | self.exception_coprocessor << 28
             | self.software_interrupts << 8
             | self.exception_code << 2
@@ -272,7 +277,9 @@ class Machine:
 
     def step(self) -> None:
         in_delay_slot = self.previous_was_control_transfer
+        branch_taken = self.previous_branch_taken
         self.previous_was_control_transfer = False
+        self.previous_branch_taken = False
         self.retired += 1
         self.complete_pending_load()
         self.random_index = FIRST_RANDOM_INDEX if self.random_index == LAST_RANDOM_INDEX else self.random_index - 1
@@ -289,10 +296,11 @@ class Machine:
             target = self.next_pc + 4
             jump = self.execute(word)
         except Trap as trap:
-            self.take_exception(trap, in_delay_slot)
+            self.take_exception(trap, in_delay_slot, branch_taken)
             return
         if jump is not None:
             target = jump
+            self.previous_branch_taken = True
         self.pc, self.next_pc = self.next_pc, target
 
     def run_interrupted_command(self) -> None:
@@ -307,11 +315,15 @@ class Machine:
         if word >> 25 == 0b0100101:
             self.coprocessor2.command(word & COP2_COMMAND_MASK)
 
-    def take_exception(self, trap: Trap, in_delay_slot: bool) -> None:
+    def take_exception(self, trap: Trap, in_delay_slot: bool, branch_taken: bool) -> None:
         self.exceptions_taken += 1
         self.exception_program_counter = (self.pc - 4) & MASK if in_delay_slot else self.pc
         self.exception_code = trap.code
         self.branch_delay = in_delay_slot
+        if self.profile is Profile.PLAYSTATION:
+            self.branch_taken = in_delay_slot and branch_taken
+            if self.branch_taken:
+                self.target_address = self.next_pc
         self.exception_coprocessor = trap.coprocessor
         if trap.bad_address is not None:
             self.bad_virtual_address = trap.bad_address
@@ -326,6 +338,7 @@ class Machine:
             vector = BOOT_EXCEPTION_VECTOR if boot else GENERAL_EXCEPTION_VECTOR
         self.pc, self.next_pc = vector, vector + 4
         self.previous_was_control_transfer = False
+        self.previous_branch_taken = False
 
     def read_cop0(self, register: int) -> int:
         return {
@@ -334,6 +347,7 @@ class Machine:
             COP0_ENTRY_LOW: self.entry_low,
             COP0_CONTEXT: self.page_table_base << 21 | self.bad_virtual_page_number << 2,
             COP0_ENTRY_HIGH: self.entry_high,
+            COP0_TARGET_ADDRESS: 0 if self.has_tlb else self.target_address,
             COP0_BAD_VIRTUAL_ADDRESS: self.bad_virtual_address,
             COP0_STATUS: self.status,
             COP0_CAUSE: self.cause,
