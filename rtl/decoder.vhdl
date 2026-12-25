@@ -24,7 +24,9 @@ entity mips_decoder is
         muldiv_operation: out muldiv_operation_t;
         trap_on_overflow: out std_ulogic;
         exception_kind: out exception_kind_t;
-        cop0_operation: out cop0_operation_t
+        cop0_operation: out cop0_operation_t;
+        cop2_operation: out cop2_operation_t;
+        cop2_register: out cop2_register_t
     );
 end entity;
 
@@ -126,6 +128,38 @@ begin
             end if;
         end procedure;
 
+        procedure coprocessor_unusable is
+        begin
+            exception_kind <= EXCEPTION_COPROCESSOR_UNUSABLE;
+        end procedure;
+
+        procedure cop2_instruction is
+        begin
+            if instruction(25) = '1' then
+                cop2_operation <= COP2_ISSUE_COMMAND;
+            else
+                case rs is
+                    when "00000" | "00010" =>
+                        cop2_operation <= COP2_READ;
+                        cop2_register <= rs(22) & rd;
+                        write_register <= rt;
+                        result_source <= RESULT_COP2;
+                    when "00100" | "00110" =>
+                        cop2_operation <= COP2_WRITE;
+                        cop2_register <= rs(22) & rd;
+                        reads_rt <= '1';
+                    when "01000" =>
+                        if rt = "00000" or rt = "00001" then
+                            cop2_operation <= COP2_BRANCH;
+                            branch_condition <= BRANCH_COPROCESSOR;
+                        else
+                            reserved_instruction;
+                        end if;
+                    when others => reserved_instruction;
+                end case;
+            end if;
+        end procedure;
+
         procedure move_from_cop0 is
         begin
             if not HAS_TLB and (rd = COP0_REGISTER_INDEX or rd = COP0_REGISTER_RANDOM
@@ -157,6 +191,8 @@ begin
         trap_on_overflow <= '0';
         exception_kind <= EXCEPTION_NONE;
         cop0_operation <= COP0_NONE;
+        cop2_operation <= COP2_NONE;
+        cop2_register <= (others => '0');
 
         case opcode_field is
             when "000000" =>
@@ -263,14 +299,43 @@ begin
                     end case;
                 end if;
 
-            when "010001" | "010010" | "010011"
-               | "110001" | "110010" | "110011"
-               | "111001" | "111010" | "111011" =>
-                exception_kind <= EXCEPTION_COPROCESSOR_UNUSABLE;
+            when "010001" | "010011"
+               | "110001" | "110011"
+               | "111001" | "111011" =>
+                coprocessor_unusable;
+
+            when "010010" =>
+                if PROFILE = PROFILE_PLAYSTATION then
+                    cop2_instruction;
+                else
+                    coprocessor_unusable;
+                end if;
+
+            when "110010" =>
+                if PROFILE = PROFILE_PLAYSTATION then
+                    memory_operation <= MEMORY_LW;
+                    operand_b_is_immediate <= '1';
+                    reads_rs <= '1';
+                    cop2_operation <= COP2_LOAD;
+                    cop2_register <= '0' & rt;
+                else
+                    coprocessor_unusable;
+                end if;
+
+            when "111010" =>
+                if PROFILE = PROFILE_PLAYSTATION then
+                    memory_operation <= MEMORY_SW;
+                    operand_b_is_immediate <= '1';
+                    reads_rs <= '1';
+                    cop2_operation <= COP2_STORE;
+                    cop2_register <= '0' & rt;
+                else
+                    coprocessor_unusable;
+                end if;
 
             when "110000" | "111000" =>
                 if PROFILE = PROFILE_PLAYSTATION then
-                    exception_kind <= EXCEPTION_COPROCESSOR_UNUSABLE;
+                    coprocessor_unusable;
                 else
                     reserved_instruction;
                 end if;

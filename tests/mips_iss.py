@@ -60,6 +60,32 @@ class Profile(Enum):
     PLAYSTATION = "playstation"
 
 
+COP2_COMMAND_MASK = 0x1FF_FFFF
+
+
+@dataclass
+class Coprocessor2:
+    registers: list[int] = field(default_factory=lambda: [0] * 64)
+    commands: list[int] = field(default_factory=list)
+
+    def read(self, index: int) -> int:
+        return self.registers[index]
+
+    def write(self, index: int, value: int) -> None:
+        self.registers[index] = value & MASK
+
+    def command(self, command: int) -> None:
+        self.commands.append(command)
+        destination, source, control = command & 31, command >> 5 & 31, 32 + (command >> 10 & 31)
+        self.registers[destination] = (
+            self.registers[destination] + self.registers[source] + self.registers[control] + 1
+        ) & MASK
+
+    @staticmethod
+    def busy_cycles(command: int) -> int:
+        return command >> 15 & 15
+
+
 class Trap(Exception):
     def __init__(self, code: int, bad_address: int | None = None, coprocessor: int = 0, refill: bool = False) -> None:
         super().__init__(code)
@@ -179,6 +205,7 @@ class Machine:
     page_table_base: int = 0
     bad_virtual_page_number: int = 0
     tlb: list[tuple[int, int]] = field(default_factory=lambda: [(0, 0)] * TLB_ENTRY_COUNT)
+    coprocessor2: Coprocessor2 = field(default_factory=Coprocessor2)
 
     def __post_init__(self) -> None:
         self.next_pc = self.pc + 4
@@ -206,6 +233,10 @@ class Machine:
         return not self.user_mode or bool(self.status >> 28 & 1)
 
     @property
+    def cop2_usable(self) -> bool:
+        return bool(self.status >> 30 & 1)
+
+    @property
     def cause(self) -> int:
         return (
             int(self.branch_delay) << 31
@@ -224,6 +255,7 @@ class Machine:
         self.random_index = FIRST_RANDOM_INDEX if self.random_index == LAST_RANDOM_INDEX else self.random_index - 1
         try:
             if self.interrupt_requested():
+                self.run_interrupted_command()
                 raise Trap(EXCEPTION_CODE_INTERRUPT)
             if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
                 raise Trap(EXCEPTION_CODE_ADDRESS_ERROR_LOAD, bad_address=self.pc)
@@ -239,6 +271,18 @@ class Machine:
         if jump is not None:
             target = jump
         self.pc, self.next_pc = self.next_pc, target
+
+    def run_interrupted_command(self) -> None:
+        if self.profile is not Profile.PLAYSTATION or not self.cop2_usable:
+            return
+        if self.pc & 3 or (self.user_mode and self.pc & 0x8000_0000):
+            return
+        physical_address = self.translate(self.pc, store=False)
+        if self.memory.bus_error(physical_address):
+            return
+        word = self.memory.read(physical_address, 4)
+        if word >> 25 == 0b0100101:
+            self.coprocessor2.command(word & COP2_COMMAND_MASK)
 
     def take_exception(self, trap: Trap, in_delay_slot: bool) -> None:
         self.exceptions_taken += 1
@@ -375,6 +419,47 @@ class Machine:
         else:
             self.write_cop0(rd, self.registers[rt])
 
+    def cop2_instruction(self, word: int, branch_target: int) -> int | None:
+        rs = (word >> 21) & 31
+        rt = (word >> 16) & 31
+        rd = (word >> 11) & 31
+        command = bool(word >> 25 & 1)
+        if not command and (rs not in (0, 2, 4, 6, 8) or (rs == 8 and rt > 1)):
+            raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
+        if not self.cop2_usable:
+            raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE, coprocessor=2)
+        if command:
+            self.coprocessor2.command(word & COP2_COMMAND_MASK)
+        elif rs == 8:
+            self.previous_was_control_transfer = True
+            return branch_target if rt == 0 else None
+        elif rs in (0, 2):
+            self.set(rt, self.coprocessor2.read((32 if rs == 2 else 0) + rd))
+        else:
+            self.coprocessor2.write((32 if rs == 6 else 0) + rd, self.registers[rt])
+        return None
+
+    def cop2_memory(self, opcode: int, address: int, rt: int) -> None:
+        if not self.cop2_usable:
+            raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE, coprocessor=2)
+        store = opcode == 0x3A
+        self.check_data_address(address, 4, store=store)
+        physical_address = self.translate(address, store=store)
+        if not store:
+            if not self.cache_isolated:
+                self.memory.record_request(physical_address)
+            self.coprocessor2.write(rt, self.load(physical_address, 4))
+            return
+        if self.cache_isolated:
+            return
+        data = self.coprocessor2.read(rt)
+        self.memory.record_request(physical_address, 0xF, data)
+        if self.memory.bus_error(physical_address):
+            raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
+        if physical_address == self.halt_address:
+            self.halted = True
+        self.memory.write(physical_address, 4, data)
+
     def unaligned(self, opcode: int, address: int, rt_value: int) -> int:
         offset = address & 3
         base = address & ~3
@@ -494,6 +579,9 @@ class Machine:
             }[opcode]
             return branch_target if taken else None
 
+        if opcode == 0x12 and self.profile is Profile.PLAYSTATION:
+            return self.cop2_instruction(word, branch_target)
+
         if opcode == 0x08:
             exact = signed32(rs_value) + signed32(signed_immediate)
             if not -(2**31) <= exact < 2**31:
@@ -548,6 +636,8 @@ class Machine:
                 self.memory.bus_write(physical_address, lanes, data)
             else:
                 self.memory.write(physical_address, size, rt_value)
+        elif opcode in (0x32, 0x3A) and self.profile is Profile.PLAYSTATION:
+            self.cop2_memory(opcode, (rs_value + signed_immediate) & MASK, rt)
         elif opcode == 0x10:
             self.cop0_instruction(word)
         elif opcode in (PLAYSTATION_COPROCESSOR_OPCODES if self.profile is Profile.PLAYSTATION else COPROCESSOR_OPCODES):

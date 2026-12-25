@@ -19,7 +19,7 @@ from core_vectors import (
     muldiv_vectors,
 )
 from mips_asm import assemble
-from mips_iss import Machine, Memory, Profile
+from mips_iss import Coprocessor2, Machine, Memory, Profile
 
 if TYPE_CHECKING:
     from stubs.mips_core import MipsCore as DUT
@@ -32,6 +32,7 @@ BIG_ENDIAN = os.environ["MIPSY_BIG_ENDIAN"] == "1"
 WAIT_STATES = os.environ.get("MIPSY_WAIT_STATES") == "1"
 PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
 HAS_TLB = PROFILE is Profile.R2000
+HAS_COP2 = PROFILE is Profile.PLAYSTATION
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -223,11 +224,12 @@ async def run_dut(
     memory: Memory,
     interrupts: InterruptSchedule = no_interrupts,
     requests: list[BusRequest] | None = None,
+    coprocessor: Coprocessor2 | None = None,
 ) -> int:
     clock = Clock(dut.clk, 10, unit="ns")
     clock.start(start_high=False)
     try:
-        return await clocked_run(dut, memory, interrupts, requests)
+        return await clocked_run(dut, memory, interrupts, requests, coprocessor or Coprocessor2())
     finally:
         clock.stop()
 
@@ -279,7 +281,11 @@ def drive_response(wait: Any, data: Any, error: Any, response: BusResponse | Non
 
 
 async def clocked_run(
-    dut: DUT, memory: Memory, interrupts: InterruptSchedule, requests: list[BusRequest] | None
+    dut: DUT,
+    memory: Memory,
+    interrupts: InterruptSchedule,
+    requests: list[BusRequest] | None,
+    coprocessor: Coprocessor2,
 ) -> int:
     reset_cycles = 3
     dut.reset.value = 1
@@ -290,14 +296,27 @@ async def clocked_run(
     dut.instruction_wait.value = 0
     dut.data_wait.value = 0
     dut.hardware_interrupts.value = 0
+    dut.cop2_read_data.value = 0
+    dut.cop2_busy.value = 0
+    coprocessor_busy_cycles = 0
     instruction_response: BusResponse | None = None
     data_response: BusResponse | None = None
     instruction_waiting = data_waiting = False
 
     for cycle in range(MAX_CYCLES):
         await FallingEdge(dut.clk)
-        if cycle == 0:
+        if HAS_COP2 and cycle >= reset_cycles:
+            dut.cop2_read_data.value = (
+                BUS_TIMING.idle_data() if coprocessor_busy_cycles
+                else coprocessor.read(dut.cop2_read_address.value.to_unsigned())
+            )
+        if cycle == 0 or HAS_COP2:
             await ReadOnly()
+        coprocessor_write = HAS_COP2 and cycle >= reset_cycles and bool(int(dut.cop2_write_enable.value))
+        coprocessor_write_address = dut.cop2_write_address.value.to_unsigned() if coprocessor_write else 0
+        coprocessor_write_data = dut.cop2_write_data.value.to_unsigned() if coprocessor_write else 0
+        coprocessor_command = HAS_COP2 and cycle >= reset_cycles and bool(int(dut.cop2_command_enable.value))
+        command = dut.cop2_command.value.to_unsigned() if coprocessor_command else 0
         fetch = bool(int(dut.instruction_read_enable.value))
         instruction_address = dut.instruction_address.value.to_unsigned() if fetch else 0
         read = cycle >= reset_cycles and bool(int(dut.data_read_enable.value))
@@ -315,6 +334,16 @@ async def clocked_run(
             if read or enables:
                 requests.append(("data", data_address, int(dut.data_cacheable.value)))
         await RisingEdge(dut.clk)
+        if coprocessor_write:
+            coprocessor.write(coprocessor_write_address, coprocessor_write_data)
+        if coprocessor_command:
+            assert not coprocessor_busy_cycles, f"COP2 command while busy at cycle {cycle}"
+            coprocessor.command(command)
+            coprocessor_busy_cycles = coprocessor.busy_cycles(command)
+        else:
+            coprocessor_busy_cycles = max(coprocessor_busy_cycles - 1, 0)
+        if HAS_COP2:
+            dut.cop2_busy.value = int(coprocessor_busy_cycles > 0)
         if not instruction_waiting:
             instruction_response = None
         if not data_waiting:
@@ -356,8 +385,11 @@ async def compare_with_reference(
     machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS, PROFILE)
     machine.run(MAX_CYCLES)
 
-    cycles = await run_dut(dut, hardware, requests=requests)
+    coprocessor = Coprocessor2()
+    cycles = await run_dut(dut, hardware, requests=requests, coprocessor=coprocessor)
     dut._log.info(f"{machine.retired} instructions, {machine.exceptions_taken} exceptions, {cycles} cycles")
+    assert coprocessor.commands == machine.coprocessor2.commands, "COP2 commands differ from the reference model"
+    assert coprocessor.registers == machine.coprocessor2.registers, "COP2 registers differ from the reference model"
 
     for index, (want, seen) in enumerate(zip_longest(reference.transactions, hardware.transactions)):
         assert want == seen, f"data bus request {index} (address, lanes, data): expected {want}, got {seen}"
@@ -1217,6 +1249,170 @@ async def playstation_cop0(dut: DUT) -> None:
     assert codes[:12] == [10] * 9 + [11] * 3, codes
     assert [entry["cause"] >> 28 & 3 for entry in log][9:12] == [0, 0, 0]
     assert [dumped_register(memory, register) for register in range(16, 21)] == [2, 0, 0, 0, MASK]
+
+
+COP2_ENABLED_STATUS = 0x4040_0101
+
+
+def cop2_command_word(destination: int, source: int, control: int, busy_cycles: int) -> int:
+    return busy_cycles << 15 | control << 10 | source << 5 | destination
+
+
+@cocotb.test(skip=not HAS_COP2)
+async def coprocessor2_transfers_and_commands(dut: DUT) -> None:
+    long_command = cop2_command_word(6, 3, 3, 15)
+    memory = await check_program(dut, f"""
+        li $t0, {COP2_ENABLED_STATUS & ~1}
+        mtc0 $t0, $12
+        li $t1, 0x11111111
+        mtc2 $t1, $3
+        mfc2 $s0, $3
+        ctc2 $t1, $3
+        cfc2 $s1, $3
+        lwc2 $4, 0x4000($0)
+        mfc2 $s2, $4
+        lwc2 $5, 0x4004($0)
+        swc2 $5, 0x4008($0)
+        cop2 {long_command}
+        mfc2 $s3, $6
+        cop2 {cop2_command_word(7, 4, 3, 7)}
+        swc2 $7, 0x400c($0)
+        cop2 {cop2_command_word(8, 5, 3, 15)}
+        mtc2 $t1, $9
+        cop2 {cop2_command_word(9, 8, 3, 3)}
+        mfc2 $s4, $9
+        lwc2 $10, 0x4000($0)
+        cop2 {cop2_command_word(10, 10, 3, 0)}
+        mfc2 $s7, $10
+        bc2f coprocessor_false
+        addiu $s5, $s5, 1
+        addiu $s5, $s5, 16
+    coprocessor_false:
+        bc2t coprocessor_true
+        addiu $s6, $s6, 1
+        addiu $s6, $s6, 16
+    coprocessor_true:
+        nop
+    """, {0x4000: 0x2222_2222, 0x4004: 0x3333_3333})
+    assert exception_log(memory) == []
+    assert [dumped_register(memory, register) for register in (16, 17, 18)] == [0x1111_1111, 0x1111_1111, 0x2222_2222]
+    assert dumped_register(memory, 19) == 0x2222_2223
+    assert memory.read(0x4008, 4) == 0x3333_3333
+    assert dumped_register(memory, 23) == 0x5555_5556
+    assert [dumped_register(memory, register) for register in (21, 22)] == [1, 17]
+
+
+@cocotb.test(skip=not HAS_COP2)
+async def coprocessor2_unusable(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        mtc2 $t1, $3
+        ctc2 $t1, $3
+        mfc2 $s0, $3
+        cfc2 $s1, $3
+        lwc2 $4, 0x4000($0)
+        swc2 $5, 0x4008($0)
+        cop2 0x7fff
+        bc2f unusable_target
+        nop
+    unusable_target:
+        .word 0x48200000
+        li $t0, 0x40400000
+        mtc0 $t0, $12
+        mfc2 $s2, $0
+    """, {0x4008: 0x5555_5555})
+    log = exception_log(memory)
+    codes = [(entry["cause"] >> 2 & 31, entry["cause"] >> 28 & 3) for entry in log]
+    assert codes == [(11, 2)] * 8 + [(10, 0)], codes
+    assert memory.read(0x4008, 4) == 0x5555_5555
+    assert [address for address, _, _ in memory.transactions if address in (0x4000, 0x4008)] == []
+
+
+@cocotb.test(skip=not HAS_COP2)
+async def interrupted_coprocessor2_command(dut: DUT) -> None:
+    command = cop2_command_word(1, 2, 3, 2)
+    memory = await check_program(dut, f"""
+        li $t0, {COP2_ENABLED_STATUS}
+        mtc0 $t0, $12
+        li $t1, 5
+        mtc2 $t1, $2
+        li $t1, 0x100
+        mtc0 $t1, $13
+    interrupted:
+        cop2 {command}
+        mfc2 $s0, $1
+        li $t0, {COP2_ENABLED_STATUS & ~(1 << 30)}
+        mtc0 $t0, $12
+        mtc0 $t1, $13
+        cop2 {command}
+        la $s1, interrupted
+    """)
+    log = exception_log(memory)
+    assert [entry["cause"] >> 2 & 31 for entry in log] == [0, 0, 11]
+    assert log[0]["exception_program_counter"] == dumped_register(memory, 17)
+    assert dumped_register(memory, 16) == 2 * (5 + 1)
+
+
+def random_coprocessor2_program(randomizer: random.Random, length: int) -> tuple[str, dict[int, int]]:
+    def random_register() -> str:
+        return f"${randomizer.choice(PROGRAM_REGISTERS)}"
+
+    def coprocessor_register() -> str:
+        return f"${randomizer.randrange(32)}"
+
+    def data_address(alignment: int = 4) -> int:
+        return DATA_BASE + randomizer.randrange(0, 0x400, alignment)
+
+    def coprocessor_operation() -> str:
+        kind = randomizer.randrange(8)
+        if kind < 4:
+            mnemonic = ("mtc2", "ctc2", "mfc2", "cfc2")[kind]
+            return f"{mnemonic} {random_register()}, {coprocessor_register()}"
+        if kind < 6:
+            return f"{randomizer.choice(['lwc2', 'swc2'])} {coprocessor_register()}, {data_address()}($0)"
+        return f"cop2 {randomizer.getrandbits(25)}"
+
+    def general_operation() -> str:
+        kind = randomizer.randrange(3)
+        if kind == 0:
+            return f"addu {random_register()}, {random_register()}, {random_register()}"
+        if kind == 1:
+            return f"lw {random_register()}, {data_address()}($0)"
+        return f"sw {random_register()}, {data_address()}($0)"
+
+    status = random_register()
+    lines = [f"li ${register}, {randomizer.getrandbits(32)}" for register in PROGRAM_REGISTERS]
+    lines += [f"li {status}, {COP2_ENABLED_STATUS}", f"mtc0 {status}, $12"]
+    label = 0
+    while len(lines) < length:
+        kind = randomizer.randrange(12)
+        if kind < 6:
+            lines.append(coprocessor_operation())
+        elif kind < 8:
+            lines.append(general_operation())
+        elif kind == 8:
+            target = f"skip{label}"
+            label += 1
+            lines += [f"{randomizer.choice(['bc2f', 'bc2t'])} {target}", coprocessor_operation(),
+                      coprocessor_operation(), f"{target}: {general_operation()}"]
+        elif kind == 9:
+            lines += [f"li {status}, 0x100", f"mtc0 {status}, $13", f"cop2 {randomizer.getrandbits(25)}"]
+        elif kind == 10:
+            mnemonic = randomizer.choice(["lwc2", "swc2"])
+            address = randomizer.choice([data_address(2) | 2, -0x4000 + randomizer.randrange(0, 0x400, 4)])
+            lines.append(f"{mnemonic} {coprocessor_register()}, {address}($0)")
+        else:
+            lines += [f"li {status}, {COP2_ENABLED_STATUS & ~(1 << 30)}", f"mtc0 {status}, $12",
+                      coprocessor_operation(), f"li {status}, {COP2_ENABLED_STATUS}", f"mtc0 {status}, $12"]
+    data = {DATA_BASE + 4 * i: randomizer.getrandbits(32) for i in range(0x100)}
+    return "\n".join(lines), data
+
+
+@cocotb.test(skip=not HAS_COP2)
+async def random_coprocessor2_programs(dut: DUT) -> None:
+    randomizer = random.Random(0x2011 + WAIT_STATES)
+    for _ in range(12):
+        program, data = random_coprocessor2_program(randomizer, 300)
+        await check_program(dut, program, data)
 
 
 @cocotb.test()

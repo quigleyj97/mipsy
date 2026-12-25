@@ -31,6 +31,7 @@ entity mips_cop0 is
         tlb_shutdown: out std_ulogic;
         kernel_mode: out std_ulogic;
         cop0_usable: out std_ulogic;
+        cop2_usable: out std_ulogic;
         boot_exception_vectors: out std_ulogic;
         entry_high: out std_ulogic_vector(31 downto 0);
         entry_low: out std_ulogic_vector(31 downto 0);
@@ -109,6 +110,7 @@ begin
     tlb_shutdown <= status_register(STATUS_TLB_SHUTDOWN);
     kernel_mode <= not status_register(1);
     cop0_usable <= not status_register(1) or status_register(28);
+    cop2_usable <= status_register(30);
     boot_exception_vectors <= status_register(22);
 
     entry_high <= entry_high_register;

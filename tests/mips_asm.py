@@ -23,6 +23,10 @@ JUMP_OPCODES = {"j": 0x02, "jal": 0x03}
 
 COP0_FUNCTION_CODES = {"tlbr": 0x01, "tlbwi": 0x02, "tlbwr": 0x06, "tlbp": 0x08, "rfe": 0x10}
 
+COP2_MOVE_CODES = {"mfc2": 0x00, "cfc2": 0x02, "mtc2": 0x04, "ctc2": 0x06}
+COP2_BRANCH_CONDITIONS = {"bc2f": 0, "bc2t": 1}
+COP2_MEMORY_OPCODES = {"lwc2": 0x32, "swc2": 0x3A}
+
 
 def r_type(function_code: int, rd: int = 0, rs: int = 0, rt: int = 0, shift_amount: int = 0) -> int:
     return (rs & 31) << 21 | (rt & 31) << 16 | (rd & 31) << 11 | (shift_amount & 31) << 6 | function_code
@@ -50,6 +54,18 @@ def mtc0(rt: int, rd: int) -> int:
 
 def cop0_function(mnemonic: str) -> int:
     return 0x10 << 26 | 1 << 25 | COP0_FUNCTION_CODES[mnemonic]
+
+
+def cop2_move(mnemonic: str, rt: int, rd: int) -> int:
+    return 0x12 << 26 | COP2_MOVE_CODES[mnemonic] << 21 | (rt & 31) << 16 | (rd & 31) << 11
+
+
+def cop2_command(command: int) -> int:
+    return 0x12 << 26 | 1 << 25 | (command & 0x1FF_FFFF)
+
+
+def cop2_branch(mnemonic: str, offset: int) -> int:
+    return 0x12 << 26 | 0x08 << 21 | COP2_BRANCH_CONDITIONS[mnemonic] << 16 | (offset & 0xFFFF)
 
 
 REGISTER_NAMES = [
@@ -150,6 +166,15 @@ def encode(mnemonic: str, operands: list[str], pc: int, labels: dict[str, int]) 
         return mtc0(register(operands[0]), register(operands[1]))
     if mnemonic in COP0_FUNCTION_CODES:
         return cop0_function(mnemonic)
+    if mnemonic in COP2_MOVE_CODES:
+        return cop2_move(mnemonic, register(operands[0]), register(operands[1]))
+    if mnemonic == "cop2":
+        return cop2_command(number(operands[0]))
+    if mnemonic in COP2_BRANCH_CONDITIONS:
+        return cop2_branch(mnemonic, offset_to(operands[0]))
+    if mnemonic in COP2_MEMORY_OPCODES:
+        offset, base = split_memory_operand(operands[1])
+        return i_type(COP2_MEMORY_OPCODES[mnemonic], base, register(operands[0]), offset)
     raise ValueError(f"unknown mnemonic {mnemonic!r}")
 
 

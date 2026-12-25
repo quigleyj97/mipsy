@@ -33,6 +33,7 @@ package mipsy_pkg is
   constant RESULT_HI     : result_source_t := "011";
   constant RESULT_LO     : result_source_t := "100";
   constant RESULT_COP0   : result_source_t := "101";
+  constant RESULT_COP2   : result_source_t := "110";
 
   subtype memory_operation_t is std_ulogic_vector(3 downto 0);
   constant MEMORY_NONE : memory_operation_t := "0000";
@@ -57,6 +58,7 @@ package mipsy_pkg is
   constant BRANCH_GTZ  : branch_condition_t := "100";
   constant BRANCH_LTZ  : branch_condition_t := "101";
   constant BRANCH_GEZ  : branch_condition_t := "110";
+  constant BRANCH_COPROCESSOR : branch_condition_t := "111";
 
   subtype jump_kind_t is std_ulogic_vector(1 downto 0);
   constant JUMP_NONE      : jump_kind_t := "00";
@@ -88,6 +90,17 @@ package mipsy_pkg is
   constant COP0_TLBWI : cop0_operation_t := "101";
   constant COP0_TLBWR : cop0_operation_t := "110";
   constant COP0_TLBP  : cop0_operation_t := "111";
+
+  subtype cop2_operation_t is std_ulogic_vector(2 downto 0);
+  constant COP2_NONE    : cop2_operation_t := "000";
+  constant COP2_READ    : cop2_operation_t := "001";
+  constant COP2_WRITE   : cop2_operation_t := "010";
+  constant COP2_ISSUE_COMMAND : cop2_operation_t := "011";
+  constant COP2_LOAD    : cop2_operation_t := "100";
+  constant COP2_STORE   : cop2_operation_t := "101";
+  constant COP2_BRANCH  : cop2_operation_t := "110";
+
+  subtype cop2_register_t is std_ulogic_vector(5 downto 0);
 
   subtype exception_code_t is std_ulogic_vector(4 downto 0);
   constant EXCEPTION_CODE_INTERRUPT            : exception_code_t := "00000";

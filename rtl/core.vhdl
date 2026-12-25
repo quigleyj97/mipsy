@@ -27,7 +27,15 @@ entity mips_core is
         data_read_data: in std_ulogic_vector(31 downto 0);
         data_bus_error: in std_ulogic;
         data_wait: in std_ulogic := '0';
-        hardware_interrupts: in std_ulogic_vector(5 downto 0)
+        hardware_interrupts: in std_ulogic_vector(5 downto 0);
+        cop2_read_address: out cop2_register_t;
+        cop2_read_data: in std_ulogic_vector(31 downto 0) := (others => '0');
+        cop2_write_enable: out std_ulogic;
+        cop2_write_address: out cop2_register_t;
+        cop2_write_data: out std_ulogic_vector(31 downto 0);
+        cop2_command_enable: out std_ulogic;
+        cop2_command: out std_ulogic_vector(24 downto 0);
+        cop2_busy: in std_ulogic := '0'
     );
 end entity;
 
@@ -65,6 +73,9 @@ architecture rtl of mips_core is
         cop0_operation: cop0_operation_t;
         cop0_register: cop0_register_t;
         coprocessor_number: std_ulogic_vector(1 downto 0);
+        cop2_operation: cop2_operation_t;
+        cop2_register: cop2_register_t;
+        cop2_command: std_ulogic_vector(24 downto 0);
     end record;
 
     constant EXECUTE_BUBBLE: execute_stage_t := (
@@ -94,7 +105,10 @@ architecture rtl of mips_core is
         exception_kind => EXCEPTION_NONE,
         cop0_operation => COP0_NONE,
         cop0_register => (others => '0'),
-        coprocessor_number => "00"
+        coprocessor_number => "00",
+        cop2_operation => COP2_NONE,
+        cop2_register => (others => '0'),
+        cop2_command => (others => '0')
     );
 
     type memory_stage_t is record
@@ -106,6 +120,8 @@ architecture rtl of mips_core is
         execute_result: word_t;
         rt_value: word_t;
         memory_operation: memory_operation_t;
+        cop2_operation: cop2_operation_t;
+        cop2_register: cop2_register_t;
     end record;
 
     constant MEMORY_BUBBLE: memory_stage_t := (
@@ -116,7 +132,9 @@ architecture rtl of mips_core is
         write_register => (others => '0'),
         execute_result => (others => '0'),
         rt_value => (others => '0'),
-        memory_operation => MEMORY_NONE
+        memory_operation => MEMORY_NONE,
+        cop2_operation => COP2_NONE,
+        cop2_register => (others => '0')
     );
 
     type writeback_stage_t is record
@@ -203,6 +221,10 @@ architecture rtl of mips_core is
     signal id_trap_on_overflow: std_ulogic;
     signal id_exception_kind: exception_kind_t;
     signal id_cop0_operation: cop0_operation_t;
+    signal id_cop2_operation: cop2_operation_t;
+    signal id_cop2_register: cop2_register_t;
+    signal id_reads_cop2: boolean;
+    signal id_accesses_cop2: boolean;
     signal id_is_control_transfer: std_ulogic;
 
     signal regfile_rs_value: word_t;
@@ -221,6 +243,8 @@ architecture rtl of mips_core is
     signal ex: execute_stage_t;
     signal ex_rs_value: word_t;
     signal ex_rt_value: word_t;
+    signal ex_store_value: word_t;
+    signal ex_interrupted_command: boolean;
     signal ex_operand_b: word_t;
     signal ex_shift_control: register_address_t;
     signal ex_data_address: word_t;
@@ -266,6 +290,7 @@ architecture rtl of mips_core is
     signal tlb_shutdown: std_ulogic;
     signal kernel_mode: std_ulogic;
     signal cop0_usable: std_ulogic;
+    signal cop2_usable: std_ulogic;
     signal boot_exception_vectors: std_ulogic;
     signal entry_high: word_t;
     signal entry_low: word_t;
@@ -285,6 +310,7 @@ architecture rtl of mips_core is
     signal mem_read_data: word_t;
     signal mem_load_result: word_t;
     signal mem_result: word_t;
+    signal mem_cop2_load_commits: boolean;
 
     signal wb: writeback_stage_t;
 
@@ -481,7 +507,9 @@ begin
             muldiv_operation => id_muldiv_operation,
             trap_on_overflow => id_trap_on_overflow,
             exception_kind => id_exception_kind,
-            cop0_operation => id_cop0_operation
+            cop0_operation => id_cop0_operation,
+            cop2_operation => id_cop2_operation,
+            cop2_register => id_cop2_register
         );
 
     u_regfile: entity work.mips_regfile
@@ -506,13 +534,18 @@ begin
     id_reads_register_written_by_execute <= ex.write_register /= "00000"
                                             and ((id_reads_rs = '1' and ex.write_register = id_rs)
                                                  or (id_reads_rt = '1' and ex.write_register = id_rt));
+    id_reads_cop2 <= id_cop2_operation = COP2_READ or id_cop2_operation = COP2_STORE
+                     or id_cop2_operation = COP2_ISSUE_COMMAND;
+    id_accesses_cop2 <= id_reads_cop2 or id_cop2_operation = COP2_WRITE;
     id_reads_load_in_memory <= mem_is_load and mem.write_register /= "00000"
                                and ((id_reads_rs = '1' and mem.write_register = id_rs)
                                     or (id_reads_rt = '1' and mem.write_register = id_rt));
     id_stall <= instruction_translation_pending = '1' or instruction_available = '0' or (id_valid = '1' and (
                     (id_reads_register_written_by_execute and (id_needs_operands_now or is_load(ex.memory_operation)))
                     or (id_needs_operands_now and id_reads_load_in_memory)
-                    or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE))));
+                    or (id_uses_hi_lo and (muldiv_busy = '1' or ex.muldiv_operation /= MULDIV_NONE))
+                    or (id_reads_cop2 and (cop2_busy = '1' or ex.cop2_operation = COP2_ISSUE_COMMAND))
+                    or (id_accesses_cop2 and ex.cop2_operation = COP2_LOAD)));
 
     process(all)
     begin
@@ -523,6 +556,7 @@ begin
             when BRANCH_GTZ => id_branch_taken <= signed(id_rs_value) > 0;
             when BRANCH_LTZ => id_branch_taken <= id_rs_value(31) = '1';
             when BRANCH_GEZ => id_branch_taken <= id_rs_value(31) = '0';
+            when BRANCH_COPROCESSOR => id_branch_taken <= id_instruction(16) = '0';
             when others => id_branch_taken <= false;
         end case;
     end process;
@@ -567,12 +601,16 @@ begin
                     exception_kind => id_exception_kind,
                     cop0_operation => id_cop0_operation,
                     cop0_register => id_cop0_register,
-                    coprocessor_number => id_coprocessor_number
+                    coprocessor_number => id_coprocessor_number,
+                    cop2_operation => id_cop2_operation,
+                    cop2_register => id_cop2_register,
+                    cop2_command => id_instruction(24 downto 0)
                 );
                 if id_valid = '0' or id_stall or ex_exception then
                     ex.valid <= '0';
                     ex.write_register <= "00000";
                     ex.muldiv_operation <= MULDIV_NONE;
+                    ex.cop2_operation <= COP2_NONE;
                 end if;
             end if;
         end if;
@@ -605,7 +643,7 @@ begin
         port map(
             memory_operation => ex.memory_operation,
             byte_offset => ex_data_address(1 downto 0),
-            register_value => ex_rt_value,
+            register_value => ex_store_value,
             bus_read_data => (others => '0'),
             bus_byte_enable => ex_byte_enable,
             bus_write_data => data_write_data,
@@ -678,6 +716,9 @@ begin
             ex_exception_coprocessor <= ex.coprocessor_number;
         elsif ex.cop0_operation /= COP0_NONE and cop0_usable = '0' then
             ex_exception_code <= EXCEPTION_CODE_COPROCESSOR_UNUSABLE;
+        elsif ex.cop2_operation /= COP2_NONE and cop2_usable = '0' then
+            ex_exception_code <= EXCEPTION_CODE_COPROCESSOR_UNUSABLE;
+            ex_exception_coprocessor <= ex.coprocessor_number;
         elsif ex.trap_on_overflow = '1' and ex_alu_overflow = '1' then
             ex_early_exception <= false;
             ex_exception_code <= EXCEPTION_CODE_OVERFLOW;
@@ -746,6 +787,7 @@ begin
             tlb_shutdown => tlb_shutdown,
             kernel_mode => kernel_mode,
             cop0_usable => cop0_usable,
+            cop2_usable => cop2_usable,
             boot_exception_vectors => boot_exception_vectors,
             entry_high => entry_high,
             entry_low => entry_low,
@@ -822,8 +864,17 @@ begin
         hi when RESULT_HI,
         lo when RESULT_LO,
         cop0_read_data when RESULT_COP0,
+        cop2_read_data when RESULT_COP2,
         std_ulogic_vector(unsigned(ex.pc) + 8) when RESULT_LINK,
         ex_alu_result when others;
+
+    ex_store_value <= cop2_read_data when ex.cop2_operation = COP2_STORE else ex_rt_value;
+    ex_interrupted_command <= ex.valid = '1' and interrupt_requested = '1' and not mem_bus_error and not pipeline_hold
+                              and cop2_usable = '1' and ex.fetch_bus_error = '0' and not ex_fetch_address_error;
+    cop2_read_address <= ex.cop2_register;
+    cop2_command <= ex.cop2_command;
+    cop2_command_enable <= '1' when ex.cop2_operation = COP2_ISSUE_COMMAND and (ex_commits = '1' or ex_interrupted_command)
+                           else '0';
 
     data_address <= translated_address(ex_data_address, data_lookup_entry_low(31 downto 12));
     data_cacheable <= cacheable(ex_data_address, data_lookup_entry_low(11));
@@ -846,11 +897,14 @@ begin
                     write_register => ex.write_register,
                     execute_result => ex_execute_result,
                     rt_value => ex_rt_value,
-                    memory_operation => ex.memory_operation
+                    memory_operation => ex.memory_operation,
+                    cop2_operation => ex.cop2_operation,
+                    cop2_register => ex.cop2_register
                 );
                 if ex_commits = '0' then
                     mem.valid <= '0';
                     mem.write_register <= "00000";
+                    mem.cop2_operation <= COP2_NONE;
                 end if;
             end if;
         end if;
@@ -874,6 +928,13 @@ begin
         );
 
     mem_is_load <= is_load(mem.memory_operation);
+    mem_cop2_load_commits <= mem.valid = '1' and mem.cop2_operation = COP2_LOAD and not mem_bus_error
+                             and not pipeline_hold;
+    cop2_write_enable <= '1' when mem_cop2_load_commits
+                                  or (ex_commits = '1' and ex.cop2_operation = COP2_WRITE)
+                         else '0';
+    cop2_write_address <= mem.cop2_register when mem.cop2_operation = COP2_LOAD else ex.cop2_register;
+    cop2_write_data <= mem_load_result when mem.cop2_operation = COP2_LOAD else ex_rt_value;
     mem_result <= mem_load_result when mem_is_load else mem.execute_result;
 
     process(clk)

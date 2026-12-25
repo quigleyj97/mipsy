@@ -24,6 +24,7 @@ JUMP = read_constants("JUMP", "jump_kind_t")
 MULDIV = read_constants("MULDIV", "muldiv_operation_t")
 EXCEPTION = read_constants("EXCEPTION", "exception_kind_t")
 COP0 = read_constants("COP0", "cop0_operation_t")
+COP2 = read_constants("COP2", "cop2_operation_t")
 PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
 HAS_TLB = PROFILE is Profile.R2000
 
@@ -45,6 +46,8 @@ class Decoded:
     trap_on_overflow: int = 0
     exception_kind: int = EXCEPTION["NONE"]
     cop0_operation: int = COP0["NONE"]
+    cop2_operation: int = COP2["NONE"]
+    cop2_register: int = 0
 
 
 REGISTER_ALU_MNEMONICS = {
@@ -144,6 +147,28 @@ def model(word: int) -> Decoded:
             decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
         return decoded
 
+    if PROFILE is Profile.PLAYSTATION and opcode == 0x12:
+        if word >> 25 & 1:
+            decoded.cop2_operation = COP2["ISSUE_COMMAND"]
+        elif rs in (0, 2):
+            decoded.cop2_operation, decoded.cop2_register = COP2["READ"], (32 if rs == 2 else 0) + rd
+            decoded.write_register, decoded.result_source = rt, RESULT["COP2"]
+        elif rs in (4, 6):
+            decoded.cop2_operation, decoded.cop2_register = COP2["WRITE"], (32 if rs == 6 else 0) + rd
+            decoded.reads_rt = 1
+        elif rs == 8 and rt in (0, 1):
+            decoded.cop2_operation, decoded.branch_condition = COP2["BRANCH"], BRANCH["COPROCESSOR"]
+        else:
+            decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
+        return decoded
+
+    if PROFILE is Profile.PLAYSTATION and opcode in (0x32, 0x3A):
+        decoded.memory_operation = MEMORY["LW" if opcode == 0x32 else "SW"]
+        decoded.operand_b_is_immediate, decoded.reads_rs = 1, 1
+        decoded.cop2_operation = COP2["LOAD" if opcode == 0x32 else "STORE"]
+        decoded.cop2_register = rt
+        return decoded
+
     if opcode in (0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B) or (
         PROFILE is Profile.PLAYSTATION and opcode in (0x30, 0x38)
     ):
@@ -224,6 +249,25 @@ async def directed_examples(dut: DUT) -> None:
             (asm.cop0_function("rfe"), {"cop0_operation": COP0["RFE"]}),
             (0xC000_0000, {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"]}),
             (0xE000_0000, {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"]}),
+            (asm.cop2_move("mfc2", 5, 7), {"cop2_operation": COP2["READ"], "cop2_register": 7, "write_register": 5,
+                                           "result_source": RESULT["COP2"]}),
+            (asm.cop2_move("cfc2", 5, 7), {"cop2_operation": COP2["READ"], "cop2_register": 39}),
+            (asm.cop2_move("mtc2", 5, 7), {"cop2_operation": COP2["WRITE"], "cop2_register": 7, "reads_rt": 1,
+                                           "write_register": 0}),
+            (asm.cop2_move("ctc2", 5, 31), {"cop2_operation": COP2["WRITE"], "cop2_register": 63}),
+            (asm.cop2_command(0x1FF_FFFF), {"cop2_operation": COP2["ISSUE_COMMAND"], "exception_kind": EXCEPTION["NONE"]}),
+            (asm.cop2_branch("bc2f", 4), {"cop2_operation": COP2["BRANCH"], "branch_condition": BRANCH["COPROCESSOR"],
+                                          "reads_rs": 0}),
+            (asm.i_type(0x32, 4, 9, 8), {"cop2_operation": COP2["LOAD"], "cop2_register": 9, "memory_operation": MEMORY["LW"],
+                                         "write_register": 0}),
+            (asm.i_type(0x3A, 4, 9, 8), {"cop2_operation": COP2["STORE"], "cop2_register": 9, "reads_rt": 0}),
+            (0x4820_0000, {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"]}),
+            (0x4902_0000, {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"]}),
+        ]
+    else:
+        examples += [
+            (asm.cop2_command(0), {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"], "cop2_operation": COP2["NONE"]}),
+            (asm.i_type(0x32, 4, 9, 8), {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"], "memory_operation": MEMORY["NONE"]}),
         ]
     for word, fields in examples:
         decoded = asdict(model(word))
