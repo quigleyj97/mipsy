@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 import cocotb
 from cocotb.triggers import Timer
+from mips_iss import TLB_REGISTERS, Profile
 from pkg_consts import read_constants
 
 if TYPE_CHECKING:
@@ -14,6 +16,8 @@ else:
 OP = read_constants("COP0", "cop0_operation_t")
 INDEX, RANDOM, ENTRYLO, CONTEXT, BADVA, ENTRYHI, STATUS, CAUSE, EPC, PRID = 0, 1, 2, 4, 8, 10, 12, 13, 14, 15
 BEV = 1 << 22
+HAS_TLB = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value)) is Profile.R2000
+PROCESSOR_ID = 0x100 if HAS_TLB else 0x2
 
 
 async def tick(dut: DUT) -> None:
@@ -70,16 +74,16 @@ async def check(dut: DUT, register: int, expected: int) -> None:
 async def reset_and_write_masks(dut: DUT) -> None:
     await reset(dut)
     for reg in range(32):
-        await check(dut, reg, {RANDOM: 63 << 8, STATUS: BEV, PRID: 0x100}.get(reg, 0))
+        await check(dut, reg, {RANDOM: 63 << 8 if HAS_TLB else 0, STATUS: BEV, PRID: PROCESSOR_ID}.get(reg, 0))
     await issue(dut, "MTC0", RANDOM, 0)
-    await check(dut, RANDOM, 62 << 8)
+    await check(dut, RANDOM, 62 << 8 if HAS_TLB else 0)
     for reg, expected in (
         (INDEX, 0x3F00), (ENTRYLO, 0xFFFF_FF00), (CONTEXT, 0xFFE0_0000),
         (BADVA, 0), (ENTRYHI, 0xFFFF_FFC0), (STATUS, 0xF04F_FF3F),
-        (CAUSE, 0x300), (EPC, 0xFFFF_FFFF), (PRID, 0x100),
+        (CAUSE, 0x300), (EPC, 0xFFFF_FFFF), (PRID, PROCESSOR_ID),
     ):
         await issue(dut, "MTC0", reg, 0xFFFF_FFFF)
-        await check(dut, reg, expected)
+        await check(dut, reg, expected if HAS_TLB or reg not in TLB_REGISTERS else 0)
     assert int(dut.cache_isolated.value) == 1
     assert int(dut.cop0_usable.value) == 1
     dut.cop0_operation.value = OP["MTC0"]
@@ -122,8 +126,8 @@ async def nested_exceptions_and_priority(dut: DUT) -> None:
     await check(dut, STATUS, 0x1C)
     await check(dut, CAUSE, 0x8000_0208)
     await check(dut, EPC, 0x8000_1030)
-    await check(dut, ENTRYHI, 0x1234_50C0)
-    await check(dut, CONTEXT, 0x12345 << 2)
+    await check(dut, ENTRYHI, 0x1234_50C0 if HAS_TLB else 0)
+    await check(dut, CONTEXT, 0x12345 << 2 if HAS_TLB else 0)
 
     dut.exception_code.value = 11
     dut.exception_coprocessor.value = 3
@@ -159,7 +163,7 @@ async def pending_and_masked_interrupts(dut: DUT) -> None:
         assert int(dut.interrupt_requested.value) == 0
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def tlb_operations(dut: DUT) -> None:
     await reset(dut)
     dut.cop0_operation.value = OP["TLBWR"]

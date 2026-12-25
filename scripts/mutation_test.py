@@ -49,7 +49,53 @@ MUTATIONS = (
     Mutation("instruction translation survives TLB shutdown", "core",
              "tlb_shutdown_discards_remembered_instruction_translation",
              "micro_tlb", "(entry_matches(0) or entry_matches(1)) and not tlb_shutdown", "entry_matches(0) or entry_matches(1)"),
+    Mutation("held load data dropped", "core_with_wait_states", "pipeline_dependencies", "core",
+             "response_read_data <= held_read_data when data_response_held = '1' else data_read_data;",
+             "response_read_data <= data_read_data;"),
+    Mutation("held bus error dropped", "core_with_wait_states", "data_bus_errors", "core",
+             "response_bus_error <= held_data_bus_error when data_response_held = '1' else data_bus_error;",
+             "response_bus_error <= data_bus_error;"),
+    Mutation("held instruction dropped", "core_with_wait_states", "pipeline_dependencies", "core",
+             "fetched_instruction <= held_instruction when instruction_response_held = '1' else instruction_data;",
+             "fetched_instruction <= instruction_data;"),
+    Mutation("fetch requested during hold", "core_with_wait_states", "pipeline_dependencies", "core",
+             "instruction_request <= '0' when pipeline_hold or fetch_translation_missing else '1';",
+             "instruction_request <= '0' when fetch_translation_missing else '1';"),
+    Mutation("commit during hold", "core_with_wait_states", "pipeline_dependencies", "core",
+             "ex_commits <= '1' when ex.valid = '1' and not ex_exception and not pipeline_hold else '0';",
+             "ex_commits <= '1' when ex.valid = '1' and not ex_exception else '0';"),
+    Mutation("decode without instruction", "core_with_wait_states", "random_programs", "core",
+             " or instruction_available = '0' or ", " or "),
+    Mutation("KSEG1 cached", "core", "cacheable_requests", "core",
+             "address(30) = '1' or address(29) = '1'", "address(30) = '1'"),
+    Mutation("micro-TLB N bit ignored", "core", "cacheable_requests", "core",
+             "micro_tlb_noncacheable;", "'0';"),
+    Mutation("stale micro-TLB frame fetched", "core", "cacheable_requests", "core",
+             "instruction_request <= '0' when pipeline_hold or fetch_translation_missing else '1';",
+             "instruction_request <= '0' when pipeline_hold else '1';"),
+    Mutation("PlayStation KSEG2 stripped", "core_playstation", "playstation_address_map", "core",
+             "if HAS_TLB or address(31 downto 30) = \"10\" then", "if HAS_TLB or address(31) = '1' then"),
+    Mutation("PlayStation KUSEG uncached above 512 MB", "core_playstation", "playstation_address_map", "core",
+             "elsif address(31) = '0' then", "elsif false then"),
+    Mutation("PlayStation garbage registers need COP0", "core_playstation", "playstation_cop0", "decoder",
+             "elsif PROFILE = PROFILE_PLAYSTATION and unsigned(rd) >= 16 then", "elsif false then"),
+    Mutation("PlayStation LWC0 reserved", "core_playstation", "playstation_cop0", "decoder",
+             "if PROFILE = PROFILE_PLAYSTATION then", "if false then"),
+    Mutation("PlayStation TLB registers readable", "decoder_playstation", "directed_examples", "decoder",
+             "if not HAS_TLB and (rd = COP0_REGISTER_INDEX", "if false and (rd = COP0_REGISTER_INDEX"),
+    Mutation("PlayStation TLB operations decoded", "decoder_playstation", "directed_examples", "decoder",
+             "if HAS_TLB then", "if true then"),
+    Mutation("PlayStation R2000 processor ID", "cop0_playstation", "reset_and_write_masks", "cop0",
+             "return PLAYSTATION_PROCESSOR_ID;", "return PROCESSOR_ID;"),
 )
+
+TESTBENCHES = {
+    "core": ("tests/test_core.py::test_core[big_endian]", "core_tb"),
+    "core_with_wait_states": ("tests/test_core.py::test_core_with_wait_states[big_endian]", "core_tb"),
+    "core_playstation": ("tests/test_core.py::test_core_playstation[no_wait_states]", "core_tb"),
+    "decoder_playstation": ("tests/test_decoder.py::test_decoder_playstation", "decoder_tb"),
+    "cop0_playstation": ("tests/test_cop0.py::test_cop0_playstation", "cop0_tb"),
+}
 
 
 def run(bench: str, tests: set[str], mutation: Mutation | None = None) -> set[str]:
@@ -70,11 +116,9 @@ def run(bench: str, tests: set[str], mutation: Mutation | None = None) -> set[st
 
         # Run the identical subset before and after mutation. One endian mode
         # suffices for these faults and keeps this optional target quick.
-        node = f"tests/test_{bench}.py::test_{bench}"
-        if bench == "core":
-            node += "[big_endian]"
+        node, testbench = TESTBENCHES.get(bench, (f"tests/test_{bench}.py::test_{bench}", f"{bench}_tb"))
         env = os.environ.copy()
-        env["COCOTB_TEST_FILTER"] = rf"^{bench}_tb\.({'|'.join(sorted(tests))})$"
+        env["COCOTB_TEST_FILTER"] = rf"^{testbench}\.({'|'.join(sorted(tests))})$"
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", node], cwd=work, env=env, check=False,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120,
@@ -83,7 +127,7 @@ def run(bench: str, tests: set[str], mutation: Mutation | None = None) -> set[st
         ran, failed = set(), set()
         for xml in (work / "build").rglob("*.result.xml"):
             for case in ET.parse(xml).iter("testcase"):
-                if case.get("classname") != f"{bench}_tb" or case.find("skipped") is not None:
+                if case.get("classname") != testbench or case.find("skipped") is not None:
                     continue
                 name = case.attrib["name"]
                 ran.add(name)

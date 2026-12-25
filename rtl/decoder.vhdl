@@ -5,6 +5,9 @@ use ieee.numeric_std.all;
 use work.mipsy_pkg.all;
 
 entity mips_decoder is
+    generic(
+        PROFILE: processor_profile_t := PROFILE_R2000
+    );
     port(
         instruction: in std_ulogic_vector(31 downto 0);
         alu_control: out alu_op_t;
@@ -34,6 +37,7 @@ architecture rtl of mips_decoder is
     alias immediate_field is instruction(15 downto 0);
 
     constant RETURN_ADDRESS_REGISTER: std_ulogic_vector(4 downto 0) := "11111";
+    constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
 
     signal sign_extended_immediate: std_ulogic_vector(31 downto 0);
     signal zero_extended_immediate: std_ulogic_vector(31 downto 0);
@@ -111,6 +115,31 @@ begin
         procedure reserved_instruction is
         begin
             exception_kind <= EXCEPTION_RESERVED_INSTRUCTION;
+        end procedure;
+
+        procedure tlb_operation(operation: cop0_operation_t) is
+        begin
+            if HAS_TLB then
+                cop0_operation <= operation;
+            else
+                reserved_instruction;
+            end if;
+        end procedure;
+
+        procedure move_from_cop0 is
+        begin
+            if not HAS_TLB and (rd = COP0_REGISTER_INDEX or rd = COP0_REGISTER_RANDOM
+                                or rd = COP0_REGISTER_ENTRY_LOW or rd = COP0_REGISTER_CONTEXT
+                                or rd = COP0_REGISTER_ENTRY_HIGH) then
+                reserved_instruction;
+            elsif PROFILE = PROFILE_PLAYSTATION and unsigned(rd) >= 16 then
+                immediate_alu_operation(ALU_LUI, (others => '0'));
+                reads_rs <= '0';
+            else
+                cop0_operation <= COP0_MFC0;
+                write_register <= rt;
+                result_source <= RESULT_COP0;
+            end if;
         end procedure;
     begin
         alu_control <= ALU_ADD;
@@ -217,19 +246,16 @@ begin
             when "010000" =>
                 if instruction(25) = '1' then
                     case function_field is
-                        when "000001" => cop0_operation <= COP0_TLBR;
-                        when "000010" => cop0_operation <= COP0_TLBWI;
-                        when "000110" => cop0_operation <= COP0_TLBWR;
-                        when "001000" => cop0_operation <= COP0_TLBP;
+                        when "000001" => tlb_operation(COP0_TLBR);
+                        when "000010" => tlb_operation(COP0_TLBWI);
+                        when "000110" => tlb_operation(COP0_TLBWR);
+                        when "001000" => tlb_operation(COP0_TLBP);
                         when "010000" => cop0_operation <= COP0_RFE;
                         when others => reserved_instruction;
                     end case;
                 else
                     case rs is
-                        when "00000" =>
-                            cop0_operation <= COP0_MFC0;
-                            write_register <= rt;
-                            result_source <= RESULT_COP0;
+                        when "00000" => move_from_cop0;
                         when "00100" =>
                             cop0_operation <= COP0_MTC0;
                             reads_rt <= '1';
@@ -241,6 +267,13 @@ begin
                | "110001" | "110010" | "110011"
                | "111001" | "111010" | "111011" =>
                 exception_kind <= EXCEPTION_COPROCESSOR_UNUSABLE;
+
+            when "110000" | "111000" =>
+                if PROFILE = PROFILE_PLAYSTATION then
+                    exception_kind <= EXCEPTION_COPROCESSOR_UNUSABLE;
+                else
+                    reserved_instruction;
+                end if;
 
             when "100000" => load(MEMORY_LB);
             when "100001" => load(MEMORY_LH);

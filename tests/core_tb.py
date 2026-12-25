@@ -19,7 +19,7 @@ from core_vectors import (
     muldiv_vectors,
 )
 from mips_asm import assemble
-from mips_iss import Machine, Memory
+from mips_iss import Machine, Memory, Profile
 
 if TYPE_CHECKING:
     from stubs.mips_core import MipsCore as DUT
@@ -30,6 +30,8 @@ Mappings = dict[int, tuple[int, int]]
 
 BIG_ENDIAN = os.environ["MIPSY_BIG_ENDIAN"] == "1"
 WAIT_STATES = os.environ.get("MIPSY_WAIT_STATES") == "1"
+PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
+HAS_TLB = PROFILE is Profile.R2000
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -40,7 +42,8 @@ HI_DUMP = 0x70B0
 LO_DUMP = 0x70B4
 HALT_ADDRESS = 0x7FFC
 REFILL_COUNT = 0x7FF0
-BUS_ERROR_REGION = range(0x0800_0000, 0x0C00_0000)
+BUS_ERROR_REGIONS = (range(0x0800_0000, 0x0C00_0000),) + (() if HAS_TLB else (range(0xFFFF_C000, 0xFFFF_D000),))
+KSEG1_CODE = range(0x1FC0_0000, 0x1FC0_2000)
 WIRED_MAPPINGS = {
     1: (0xFFFF_C000, 0x0800_0700),
     2: (0x0000_2000, 0x0000_2100),
@@ -124,7 +127,7 @@ resume_interrupted:
 PROLOGUE = "\n".join(f"move ${register}, $0" for register in range(1, 32)) + "\nmthi $0\nmtlo $0"
 EPILOGUE = "\n".join(f"sw ${register}, {DUMP_BASE + 4 * register}($0)" for register in range(1, 32)) + "\n" + "\n".join(
     f"mfc0 $t0, ${cop0_register}\nsw $t0, {COP0_DUMP + 4 * index}($0)"
-    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15))
+    for index, cop0_register in enumerate((0, 2, 4, 8, 10, 12, 13, 14, 15) if HAS_TLB else (8, 12, 13, 14, 15))
 ) + f"""
 mfhi $t0
 sw $t0, {HI_DUMP}($0)
@@ -141,7 +144,7 @@ def physical_address(address: int) -> int:
 
 
 def code_physical_address(address: int, mappings: Mappings) -> int:
-    for entry_high, entry_low in mappings.values():
+    for entry_high, entry_low in mappings.values() if HAS_TLB else ():
         if entry_high >> 12 == address >> 12:
             return entry_low & 0xFFFF_F000 | address & 0xFFF
     return physical_address(address)
@@ -164,6 +167,16 @@ def boot_source(code_base: int, mappings: Mappings) -> str:
     .org {RESET_VECTOR + 0x180}
     {EXCEPTION_HANDLER}
 boot:
+    {tlb_setup_source(mappings) if HAS_TLB else ""}
+    lui $k0, {code_base >> 16}
+    ori $k0, $k0, {code_base & 0xFFFF}
+    jr $k0
+    nop
+    """
+
+
+def tlb_setup_source(mappings: Mappings) -> str:
+    return f"""
     move $t3, $0
     li $t1, 64
     lui $t2, 0xc000
@@ -182,17 +195,13 @@ clear_tlb:
     mtc0 $0, $0
     mtc0 $0, $2
     mtc0 $0, $10
-    lui $k0, {code_base >> 16}
-    ori $k0, $k0, {code_base & 0xFFFF}
-    jr $k0
-    nop
     """
 
 
 def build_memory(
     program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE, mappings: Mappings = WIRED_MAPPINGS
 ) -> Memory:
-    memory = Memory(BIG_ENDIAN, bus_error_region=BUS_ERROR_REGION)
+    memory = Memory(BIG_ENDIAN, bus_error_regions=BUS_ERROR_REGIONS)
     memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base, mappings), RESET_VECTOR))
     for offset, word in enumerate(assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base)):
         memory.load_words(code_physical_address(code_base + 4 * offset, mappings), [word])
@@ -344,7 +353,7 @@ async def compare_with_reference(
     dut: DUT, hardware: Memory, requests: list[BusRequest] | None = None
 ) -> Memory:
     reference = copy.deepcopy(hardware)
-    machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS)
+    machine = Machine(reference, RESET_VECTOR, HALT_ADDRESS, PROFILE)
     machine.run(MAX_CYCLES)
 
     cycles = await run_dut(dut, hardware, requests=requests)
@@ -675,9 +684,15 @@ async def precise_exceptions(dut: DUT) -> None:
         (".word 0x48000000", 11, None),
         ("lw $t0, 0x4001($0)", 4, 0x4001),
         ("sw $s1, 0x4002($0)", 5, 0x4002),
-        ("lw $t0, 0x1000($0)", 2, 0x1000),
-        ("sw $s1, 0x1004($0)", 3, 0x1004),
-        ("sw $s1, 0x3010($0)", 1, 0x3010),
+        *((
+            ("lw $t0, 0x1000($0)", 2, 0x1000),
+            ("sw $s1, 0x1004($0)", 3, 0x1004),
+            ("sw $s1, 0x3010($0)", 1, 0x3010),
+        ) if HAS_TLB else (
+            ("mfc0 $t0, $4", 10, None),
+            ("mfc0 $t0, $0", 10, None),
+            ("tlbp", 10, None),
+        )),
         ("lw $t0, 0($s4)", 7, None),
         ("sw $s1, 4($s4)", 7, None),
     )
@@ -709,20 +724,21 @@ async def precise_exceptions(dut: DUT) -> None:
                 "cause": cause, "exception_program_counter": epc,
                 "bad_virtual_address": badva, "status": bev | 0x34,
             })
-        lines.extend(["b finish", "nop", "escaped: addiu $s2, $s2, 1", "jr $s7", "nop",
-                      "finish: tlbr", "mfc0 $s5, $10", "mfc0 $s6, $4"])
+        finish = ("finish: tlbr", "mfc0 $s5, $10", "mfc0 $s6, $4") if HAS_TLB else ("finish: nop",)
+        lines.extend(["b finish", "nop", "escaped: addiu $s2, $s2, 1", "jr $s7", "nop", *finish])
         memory = build_memory("\n".join(lines), {})
         vector = 0xBFC0_0100 if bev else 0x8000_0000
         handler = f"{USER_TLB_MISS_HANDLER}\n.org {vector + 0x80}\n{RECORD_EXCEPTION}\njr $s7\nrfe"
         memory.load_words(physical_address(vector), assemble(handler, vector))
         await compare_with_reference(dut, memory)
         assert exception_log(memory) == expected
-        assert memory.read(REFILL_COUNT, 4) == 2 * len(branches)
+        assert memory.read(REFILL_COUNT, 4) == (2 * len(branches) if HAS_TLB else 0)
         assert all(memory.read(0x4100 + 4 * i, 4) == 0x55 for i in range(len(expected)))
         assert dumped_register(memory, 19) == len(expected)  # older increments committed
         assert dumped_register(memory, 18) == dumped_register(memory, 31) == 0
-        assert dumped_register(memory, 21) == 0xC000_8000  # unchanged TLB slot 8
-        assert dumped_register(memory, 22) & 0xFFE0_0000 == 0  # Context.PTEBase
+        if HAS_TLB:
+            assert dumped_register(memory, 21) == 0xC000_8000  # unchanged TLB slot 8
+            assert dumped_register(memory, 22) & 0xFFE0_0000 == 0  # Context.PTEBase
         assert memory.read(HI_DUMP, 4) == memory.read(LO_DUMP, 4) == 0
         assert memory.read(0x4000, 4) == memory.read(0x3010, 4) == 0
 
@@ -841,7 +857,7 @@ async def hardware_interrupt(dut: DUT) -> None:
     assert dumped_register(memory, 16) > 5
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def tlb_registers_and_instructions(dut: DUT) -> None:
     memory = await check_program(dut, f"""
         li $s1, 8
@@ -982,7 +998,7 @@ async def tlb_registers_and_instructions(dut: DUT) -> None:
     assert stored[20:22] == [8, 63], stored[20:22]
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def address_translation(dut: DUT) -> None:
     memory = await check_program(dut, """
         li $t0, 0x800
@@ -1064,7 +1080,7 @@ async def address_translation(dut: DUT) -> None:
     assert dumped_register(memory, 21) == 1 and dumped_register(memory, 22) == 2
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def cacheable_requests(dut: DUT) -> None:
     noncacheable_mappings = {11: (0x0000_8000, 0x0000_8F00), 12: (0x0000_9000, 0x0000_9F00)}
     memory = build_memory("""
@@ -1096,20 +1112,111 @@ async def cacheable_requests(dut: DUT) -> None:
     await compare_with_reference(dut, memory, requests)
     assert exception_log(memory) == []
     assert dumped_register(memory, 18) == 3
-
-    def flags(kind: str, addresses: range) -> set[int]:
-        return {cacheable for seen, address, cacheable in requests if seen == kind and address in addresses}
-
-    assert flags("data", range(0x4100, 0x4104)) == {1}, "KSEG0 data"
-    assert flags("data", range(0x4200, 0x4204)) == {0}, "KSEG1 data"
-    assert flags("data", range(0x4300, 0x4304)) == {1}, "mapped data, N clear"
-    assert flags("data", range(0x8400, 0x8404)) == {0}, "mapped data, N set"
-    assert flags("instruction", range(0x1FC0_0000, 0x1FC0_2000)) == {0}, "KSEG1 code"
-    assert flags("instruction", range(0x6800, 0x6808)) == {1}, "KSEG0 code"
-    assert flags("instruction", range(0x6C00, 0x6C08)) == {1}, "mapped code, N clear"
-    assert flags("instruction", range(0x9000, 0x9008)) == {0}, "mapped code, N set"
-    subroutine_fetches = {address for seen, address, _ in requests if seen == "instruction" and address < 0x1FC0_0000}
+    assert request_flags(requests, "data", range(0x4100, 0x4104)) == {1}, "KSEG0 data"
+    assert request_flags(requests, "data", range(0x4200, 0x4204)) == {0}, "KSEG1 data"
+    assert request_flags(requests, "data", range(0x4300, 0x4304)) == {1}, "mapped data, N clear"
+    assert request_flags(requests, "data", range(0x8400, 0x8404)) == {0}, "mapped data, N set"
+    assert request_flags(requests, "instruction", KSEG1_CODE) == {0}, "KSEG1 code"
+    assert request_flags(requests, "instruction", range(0x6800, 0x6808)) == {1}, "KSEG0 code"
+    assert request_flags(requests, "instruction", range(0x6C00, 0x6C08)) == {1}, "mapped code, N clear"
+    assert request_flags(requests, "instruction", range(0x9000, 0x9008)) == {0}, "mapped code, N set"
+    subroutine_fetches = subroutine_fetch_addresses(requests)
     assert subroutine_fetches == {0x6800, 0x6804, 0x6C00, 0x6C04, 0x9000, 0x9004}, sorted(map(hex, subroutine_fetches))
+
+
+@cocotb.test(skip=HAS_TLB)
+async def playstation_address_map(dut: DUT) -> None:
+    memory = build_memory("""
+        lui $s0, 0x8000
+        lui $s1, 0xa000
+        lui $s2, 0xfffe
+        lui $s3, 0x2000
+        li $t0, 0x1234
+        sw $t0, 0x4100($0)
+        lw $t1, 0x4100($0)
+        sw $t0, 0x4200($s0)
+        lw $t2, 0x4200($s0)
+        sw $t0, 0x4300($s1)
+        lw $t3, 0x4300($s1)
+        sw $t0, 0x130($s2)
+        lw $t4, 0x130($s2)
+        sw $t0, 0x4400($s3)
+        lw $t5, 0x4400($s3)
+        li $t9, 0x6800
+        jalr $t9
+        nop
+        ori $t9, $s0, 0x6c00
+        jalr $t9
+        nop
+        ori $t9, $s2, 0x200
+        jalr $t9
+        nop
+        ori $t9, $s3, 0x6800
+        jalr $t9
+        nop
+    """, {})
+    for address in (0x6800, 0x6C00, 0xFFFE_0200, 0x2000_6800):
+        memory.load_words(address, assemble("jr $ra\naddiu $s4, $s4, 1", 0))
+    requests: list[BusRequest] = []
+    await compare_with_reference(dut, memory, requests)
+    assert exception_log(memory) == []
+    assert dumped_register(memory, 20) == 4
+    assert [dumped_register(memory, register) for register in range(9, 14)] == [0x1234] * 5
+    assert request_flags(requests, "data", range(0x4100, 0x4104)) == {1}, "KUSEG data"
+    assert request_flags(requests, "data", range(0x4200, 0x4204)) == {1}, "KSEG0 data"
+    assert request_flags(requests, "data", range(0x4300, 0x4304)) == {0}, "KSEG1 data"
+    assert request_flags(requests, "data", range(0xFFFE_0130, 0xFFFE_0134)) == {0}, "KSEG2 data"
+    assert request_flags(requests, "data", range(0x2000_4400, 0x2000_4404)) == {1}, "KUSEG data above 512 MB"
+    assert request_flags(requests, "instruction", KSEG1_CODE) == {0}, "KSEG1 code"
+    assert request_flags(requests, "instruction", range(0x6800, 0x6808)) == {1}, "KUSEG code"
+    assert request_flags(requests, "instruction", range(0x6C00, 0x6C08)) == {1}, "KSEG0 code"
+    assert request_flags(requests, "instruction", range(0xFFFE_0200, 0xFFFE_0208)) == {0}, "KSEG2 code"
+    assert request_flags(requests, "instruction", range(0x2000_6800, 0x2000_6808)) == {1}, "KUSEG code above 512 MB"
+    subroutine_fetches = subroutine_fetch_addresses(requests)
+    assert subroutine_fetches == {
+        0x6800, 0x6804, 0x6C00, 0x6C04, 0xFFFE_0200, 0xFFFE_0204, 0x2000_6800, 0x2000_6804,
+    }, sorted(map(hex, subroutine_fetches))
+
+
+@cocotb.test(skip=HAS_TLB)
+async def playstation_cop0(dut: DUT) -> None:
+    memory = await check_program(dut, """
+        li $s0, -1
+        li $s1, -1
+        li $s2, -1
+        li $s3, -1
+        li $s4, -1
+        mfc0 $t0, $0
+        mfc0 $t0, $1
+        mfc0 $t0, $2
+        mfc0 $t0, $4
+        mfc0 $t0, $10
+        tlbr
+        tlbwi
+        tlbwr
+        tlbp
+        .word 0xc0000000
+        .word 0xe0000000
+        li $t1, 0x1234
+        mtc0 $t1, $0
+        mtc0 $t1, $10
+        mfc0 $s0, $15
+        mfc0 $s1, $16
+        li $t0, 0x00400008
+        mtc0 $t0, $12
+        la $t1, user
+        jr $t1
+        rfe
+    user:
+        mfc0 $s2, $17
+        mfc0 $s3, $31
+        mfc0 $s4, $12
+    """, code_base=0x6000)
+    log = exception_log(memory)
+    codes = [entry["cause"] >> 2 & 31 for entry in log]
+    assert codes[:12] == [10] * 9 + [11] * 3, codes
+    assert [entry["cause"] >> 28 & 3 for entry in log][9:12] == [0, 0, 0]
+    assert [dumped_register(memory, register) for register in range(16, 21)] == [2, 0, 0, 0, MASK]
 
 
 @cocotb.test()
@@ -1182,7 +1289,7 @@ async def isolated_accesses_still_check_addresses(dut: DUT) -> None:
     """)
     assert dumped_register(memory, 9) == 4 << 2
     assert dumped_register(memory, 10) == 0x0049_0000
-    assert dumped_register(memory, 11) == 1 << 2
+    assert dumped_register(memory, 11) == (1 << 2 if HAS_TLB else 4 << 2)
 
 
 @cocotb.test()
@@ -1366,7 +1473,7 @@ def tlb_shutdown_memory(program: str, first_index: int = 9, second_index: int = 
         {program}
         {TLB_SHUTDOWN_HALT}
     """
-    memory = Memory(BIG_ENDIAN, bus_error_region=BUS_ERROR_REGION)
+    memory = Memory(BIG_ENDIAN, bus_error_regions=BUS_ERROR_REGIONS)
     memory.load_words(physical_address(RESET_VECTOR), assemble(source, RESET_VECTOR))
     memory.write(0x4000, 4, 0x1234_5678)
     return memory
@@ -1376,7 +1483,7 @@ def tlb_shutdown_log(memory: Memory, count: int) -> list[list[int]]:
     return [[memory.read(EXCEPTION_LOG + 20 * entry + 4 * offset, 4) for offset in range(5)] for entry in range(count)]
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def data_access_shuts_down_tlb(dut: DUT) -> None:
     program = """
         sw $s0, 0x4900($s7)
@@ -1415,7 +1522,7 @@ async def data_access_shuts_down_tlb(dut: DUT) -> None:
         assert memory.read(0x4010, 4) == 0
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def fetch_shuts_down_tlb(dut: DUT) -> None:
     memory = await compare_with_reference(dut, tlb_shutdown_memory("""
         li $t0, 0x4000
@@ -1432,7 +1539,7 @@ async def fetch_shuts_down_tlb(dut: DUT) -> None:
     assert memory.read(0x4900, 4) == 0x0060_0000
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def probe_shuts_down_tlb(dut: DUT) -> None:
     for first_index, second_index in [(8, 9), (8, 10), (8, 12), (8, 24), (16, 48), (0, 8), (62, 63), (9, 54)]:
         memory = await compare_with_reference(dut, tlb_shutdown_memory("""
@@ -1450,6 +1557,14 @@ async def probe_shuts_down_tlb(dut: DUT) -> None:
         assert stored == [0x0040_0000, 0x0060_0000, 0x8000_0100], [hex(word) for word in stored]
 
 
+def request_flags(requests: list[BusRequest], kind: str, addresses: range) -> set[int]:
+    return {cacheable for seen, address, cacheable in requests if seen == kind and address in addresses}
+
+
+def subroutine_fetch_addresses(requests: list[BusRequest]) -> set[int]:
+    return {address for seen, address, _ in requests if seen == "instruction" and address not in KSEG1_CODE}
+
+
 def subroutine_memory(program: str, subroutines: dict[int, str], code_base: int = KERNEL_CODE_BASE) -> Memory:
     memory = build_memory(program, {}, code_base)
     for address, source in subroutines.items():
@@ -1457,7 +1572,7 @@ def subroutine_memory(program: str, subroutines: dict[int, str], code_base: int 
     return memory
 
 
-@cocotb.test(skip=WAIT_STATES)
+@cocotb.test(skip=WAIT_STATES or not HAS_TLB)
 async def instruction_translation_stalls(dut: DUT) -> None:
     async def cycles(iterations: int, mapped: bool, callees: tuple[int, ...]) -> int:
         segment = 0 if mapped else 0x8000
@@ -1487,7 +1602,7 @@ async def instruction_translation_stalls(dut: DUT) -> None:
             assert stalls == expected, f"{callees}, {iterations} iterations: {stalls} stalls, expected {expected}"
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def remembered_instruction_translations_are_replaced(dut: DUT) -> None:
     page = 0x0002_0000
     call = f"li $t9, {page:#x}\njalr $t9\nnop"
@@ -1528,7 +1643,7 @@ async def remembered_instruction_translations_are_replaced(dut: DUT) -> None:
     assert [(entry["cause"], entry["bad_virtual_address"]) for entry in log] == [(2 << 2, page)], log
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def tlb_shutdown_discards_remembered_instruction_translation(dut: DUT) -> None:
     memory = tlb_shutdown_memory("""
         li $t0, 0x5000
@@ -1552,7 +1667,7 @@ async def tlb_shutdown_discards_remembered_instruction_translation(dut: DUT) -> 
     assert memory.read(0x4900, 4) == 2
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def delay_slot_on_next_page(dut: DUT) -> None:
     program = """
         la $ra, returned
@@ -1680,7 +1795,7 @@ async def random_programs(dut: DUT) -> None:
         await check_program(dut, program, data)
 
 
-@cocotb.test()
+@cocotb.test(skip=not HAS_TLB)
 async def random_programs_across_mapped_pages(dut: DUT) -> None:
     randomizer = random.Random(0x2010 + BIG_ENDIAN)
     for _ in range(12):

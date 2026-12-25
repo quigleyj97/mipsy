@@ -4,6 +4,8 @@ use ieee.std_logic_1164.all;
 
 package mipsy_pkg is
 
+  type processor_profile_t is (PROFILE_R2000, PROFILE_PLAYSTATION);
+
   -- ALU operation select, driven by the decoder.
   --
   -- tests/alu_tb.py reads the ALU_* constants out of this file, so keep each on
@@ -119,5 +121,6 @@ package mipsy_pkg is
   constant USER_TLB_MISS_VECTOR      : std_ulogic_vector(31 downto 0) := x"80000000";
   constant BOOT_USER_TLB_MISS_VECTOR : std_ulogic_vector(31 downto 0) := x"BFC00100";
   constant PROCESSOR_ID             : std_ulogic_vector(31 downto 0) := x"00000100";
+  constant PLAYSTATION_PROCESSOR_ID : std_ulogic_vector(31 downto 0) := x"00000002";
 
 end package mipsy_pkg;

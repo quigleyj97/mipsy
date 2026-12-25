@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import cocotb
 import mips_asm as asm
 from cocotb.triggers import Timer
+from mips_iss import TLB_REGISTERS, Profile
 from pkg_consts import read_constants
 
 if TYPE_CHECKING:
@@ -22,6 +24,8 @@ JUMP = read_constants("JUMP", "jump_kind_t")
 MULDIV = read_constants("MULDIV", "muldiv_operation_t")
 EXCEPTION = read_constants("EXCEPTION", "exception_kind_t")
 COP0 = read_constants("COP0", "cop0_operation_t")
+PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
+HAS_TLB = PROFILE is Profile.R2000
 
 
 @dataclass
@@ -124,10 +128,14 @@ def model(word: int) -> Decoded:
     if opcode == 0x10:
         if word >> 25 & 1:
             mnemonic = COP0_MNEMONIC_BY_FUNCTION_CODE.get(function_code)
-            if mnemonic:
+            if mnemonic and (HAS_TLB or mnemonic == "rfe"):
                 decoded.cop0_operation = COP0[mnemonic.upper()]
             else:
                 decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
+        elif rs == 0 and not HAS_TLB and rd in TLB_REGISTERS:
+            decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
+        elif rs == 0 and PROFILE is Profile.PLAYSTATION and rd >= 16:
+            decoded.alu_control, decoded.operand_b_is_immediate, decoded.write_register, decoded.immediate = ALU["LUI"], 1, rt, 0
         elif rs == 0:
             decoded.cop0_operation, decoded.write_register, decoded.result_source = COP0["MFC0"], rt, RESULT["COP0"]
         elif rs == 4:
@@ -136,7 +144,9 @@ def model(word: int) -> Decoded:
             decoded.exception_kind = EXCEPTION["RESERVED_INSTRUCTION"]
         return decoded
 
-    if opcode in (0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B):
+    if opcode in (0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B) or (
+        PROFILE is Profile.PLAYSTATION and opcode in (0x30, 0x38)
+    ):
         decoded.exception_kind = EXCEPTION["COPROCESSOR_UNUSABLE"]
         return decoded
 
@@ -202,6 +212,19 @@ async def directed_examples(dut: DUT) -> None:
         (0xFFFF_FFFF, {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"]}),
         (0x4400_0000, {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"]}),
     ]
+    if PROFILE is Profile.PLAYSTATION:
+        examples += [
+            (asm.mfc0(5, 0), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "cop0_operation": COP0["NONE"]}),
+            (asm.mfc0(5, 10), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "write_register": 0}),
+            (asm.mfc0(5, 12), {"cop0_operation": COP0["MFC0"], "write_register": 5, "result_source": RESULT["COP0"]}),
+            (asm.mfc0(5, 16), {"cop0_operation": COP0["NONE"], "write_register": 5, "alu_control": ALU["LUI"],
+                               "operand_b_is_immediate": 1, "immediate": 0, "reads_rs": 0}),
+            (asm.mtc0(5, 0), {"cop0_operation": COP0["MTC0"], "exception_kind": EXCEPTION["NONE"]}),
+            (asm.cop0_function("tlbwi"), {"exception_kind": EXCEPTION["RESERVED_INSTRUCTION"], "cop0_operation": COP0["NONE"]}),
+            (asm.cop0_function("rfe"), {"cop0_operation": COP0["RFE"]}),
+            (0xC000_0000, {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"]}),
+            (0xE000_0000, {"exception_kind": EXCEPTION["COPROCESSOR_UNUSABLE"]}),
+        ]
     for word, fields in examples:
         decoded = asdict(model(word))
         for k, v in fields.items():

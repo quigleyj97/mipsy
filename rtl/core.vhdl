@@ -7,7 +7,8 @@ use work.mipsy_pkg.all;
 entity mips_core is
     generic(
         RESET_VECTOR: std_ulogic_vector(31 downto 0) := x"BFC00000";
-        BIG_ENDIAN: boolean := true
+        BIG_ENDIAN: boolean := true;
+        PROFILE: processor_profile_t := PROFILE_R2000
     );
     port(
         clk: in std_ulogic;
@@ -31,6 +32,8 @@ entity mips_core is
 end entity;
 
 architecture rtl of mips_core is
+    constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
+
     subtype word_t is std_ulogic_vector(31 downto 0);
     subtype register_address_t is std_ulogic_vector(4 downto 0);
 
@@ -305,12 +308,15 @@ architecture rtl of mips_core is
 
     function is_mapped(address: word_t) return boolean is
     begin
-        return address(31) = '0' or address(30) = '1';
+        return HAS_TLB and (address(31) = '0' or address(30) = '1');
     end function;
 
     function unmapped_physical_address(address: word_t) return word_t is
     begin
-        return "000" & address(28 downto 0);
+        if HAS_TLB or address(31 downto 30) = "10" then
+            return "000" & address(28 downto 0);
+        end if;
+        return address;
     end function;
 
     function translated_address(address: word_t; page_frame_number: std_ulogic_vector(19 downto 0)) return word_t is
@@ -325,7 +331,9 @@ architecture rtl of mips_core is
     begin
         if is_mapped(address) then
             return not noncacheable_page;
-        elsif address(29) = '1' then
+        elsif address(31) = '0' then
+            return '1';
+        elsif address(30) = '1' or address(29) = '1' then
             return '0';
         end if;
         return '1';
@@ -415,20 +423,6 @@ begin
     micro_tlb_fill_enable <= instruction_translation_pending and instruction_lookup_hit
                              and instruction_lookup_entry_low(9) when not pipeline_hold else '0';
 
-    u_micro_tlb: entity work.mips_micro_tlb
-        port map(
-            clk => clk,
-            flush => micro_tlb_flush,
-            tlb_shutdown => tlb_shutdown,
-            lookup_page => fetch_address(31 downto 12),
-            lookup_hit => micro_tlb_hit,
-            lookup_frame => micro_tlb_frame,
-            lookup_noncacheable => micro_tlb_noncacheable,
-            fill_enable => micro_tlb_fill_enable,
-            fill_page => instruction_lookup_page,
-            fill_frame => instruction_lookup_entry_low(31 downto 12),
-            fill_noncacheable => instruction_lookup_entry_low(11)
-        );
 
     process(clk)
     begin
@@ -470,6 +464,7 @@ begin
     end process;
 
     u_decoder: entity work.mips_decoder
+        generic map(PROFILE => PROFILE)
         port map(
             instruction => id_instruction,
             alu_control => id_alu_control,
@@ -727,6 +722,7 @@ begin
                         GENERAL_EXCEPTION_VECTOR;
 
     u_cop0: entity work.mips_cop0
+        generic map(PROFILE => PROFILE)
         port map(
             clk => clk,
             reset => reset,
@@ -764,29 +760,61 @@ begin
             probe_index => probe_index
         );
 
-    u_tlb: entity work.mips_tlb
-        port map(
-            clk => clk,
-            tlb_shutdown => tlb_shutdown,
-            tlb_write_enable => tlb_write_enable,
-            tlb_write_index => tlb_write_index,
-            entry_high => entry_high,
-            entry_low => entry_low,
-            tlb_index => tlb_index,
-            tlb_read_entry_high => tlb_read_entry_high,
-            tlb_read_entry_low => tlb_read_entry_low,
-            probe_hit => probe_hit,
-            probe_multiple_match => probe_multiple_match,
-            probe_index => probe_index,
-            instruction_lookup_page => instruction_lookup_page,
-            instruction_lookup_hit => instruction_lookup_hit,
-            instruction_lookup_multiple_match => instruction_lookup_multiple_match,
-            instruction_lookup_entry_low => instruction_lookup_entry_low,
-            data_lookup_page => data_lookup_page,
-            data_lookup_hit => data_lookup_hit,
-            data_lookup_multiple_match => data_lookup_multiple_match,
-            data_lookup_entry_low => data_lookup_entry_low
-        );
+    tlb_present: if HAS_TLB generate
+        u_micro_tlb: entity work.mips_micro_tlb
+            port map(
+                clk => clk,
+                flush => micro_tlb_flush,
+                tlb_shutdown => tlb_shutdown,
+                lookup_page => fetch_address(31 downto 12),
+                lookup_hit => micro_tlb_hit,
+                lookup_frame => micro_tlb_frame,
+                lookup_noncacheable => micro_tlb_noncacheable,
+                fill_enable => micro_tlb_fill_enable,
+                fill_page => instruction_lookup_page,
+                fill_frame => instruction_lookup_entry_low(31 downto 12),
+                fill_noncacheable => instruction_lookup_entry_low(11)
+            );
+
+        u_tlb: entity work.mips_tlb
+            port map(
+                clk => clk,
+                tlb_shutdown => tlb_shutdown,
+                tlb_write_enable => tlb_write_enable,
+                tlb_write_index => tlb_write_index,
+                entry_high => entry_high,
+                entry_low => entry_low,
+                tlb_index => tlb_index,
+                tlb_read_entry_high => tlb_read_entry_high,
+                tlb_read_entry_low => tlb_read_entry_low,
+                probe_hit => probe_hit,
+                probe_multiple_match => probe_multiple_match,
+                probe_index => probe_index,
+                instruction_lookup_page => instruction_lookup_page,
+                instruction_lookup_hit => instruction_lookup_hit,
+                instruction_lookup_multiple_match => instruction_lookup_multiple_match,
+                instruction_lookup_entry_low => instruction_lookup_entry_low,
+                data_lookup_page => data_lookup_page,
+                data_lookup_hit => data_lookup_hit,
+                data_lookup_multiple_match => data_lookup_multiple_match,
+                data_lookup_entry_low => data_lookup_entry_low
+            );
+    else generate
+        micro_tlb_hit <= '0';
+        micro_tlb_frame <= (others => '0');
+        micro_tlb_noncacheable <= '0';
+        tlb_read_entry_high <= (others => '0');
+        tlb_read_entry_low <= (others => '0');
+        probe_hit <= '0';
+        probe_multiple_match <= '0';
+        probe_index <= (others => '0');
+        instruction_lookup_hit <= '0';
+        instruction_lookup_multiple_match <= '0';
+        instruction_lookup_entry_low <= (others => '0');
+        data_lookup_hit <= '0';
+        data_lookup_multiple_match <= '0';
+        data_lookup_entry_low <= (others => '0');
+    end generate;
 
     ex_starts_muldiv <= '1' when ex_early_commits = '1' and ex.muldiv_operation /= MULDIV_NONE else '0';
 

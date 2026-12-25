@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 
 MASK = 0xFFFF_FFFF
 
@@ -41,7 +42,10 @@ USER_TLB_MISS_VECTOR = 0x8000_0000
 BOOT_USER_TLB_MISS_VECTOR = 0xBFC0_0100
 TLB_EXCEPTION_CODES = {EXCEPTION_CODE_TLB_MODIFICATION, EXCEPTION_CODE_TLB_LOAD, EXCEPTION_CODE_TLB_STORE}
 PROCESSOR_ID = 0x0000_0100
+PLAYSTATION_PROCESSOR_ID = 0x0000_0002
 COPROCESSOR_OPCODES = {0x11, 0x12, 0x13, 0x31, 0x32, 0x33, 0x39, 0x3A, 0x3B}
+PLAYSTATION_COPROCESSOR_OPCODES = COPROCESSOR_OPCODES | {0x30, 0x38}
+TLB_REGISTERS = {COP0_INDEX, COP0_RANDOM, COP0_ENTRY_LOW, COP0_CONTEXT, COP0_ENTRY_HIGH}
 
 ENTRY_HIGH_WRITABLE_BITS = 0xFFFF_FFC0
 ENTRY_LOW_WRITABLE_BITS = 0xFFFF_FF00
@@ -49,6 +53,11 @@ TLB_ENTRY_COUNT = 64
 FIRST_RANDOM_INDEX = 63
 LAST_RANDOM_INDEX = 8
 TLBR, TLBWI, TLBWR, TLBP, RFE = 0x01, 0x02, 0x06, 0x08, 0x10
+
+
+class Profile(Enum):
+    R2000 = "r2000"
+    PLAYSTATION = "playstation"
 
 
 class Trap(Exception):
@@ -96,7 +105,7 @@ def multiply_divide(mnemonic: str, rs_value: int, rt_value: int) -> tuple[int, i
 class Memory:
     big_endian: bool
     bytes_: dict[int, int] = field(default_factory=dict)
-    bus_error_region: range = range(0)
+    bus_error_regions: tuple[range, ...] = ()
     # Physical address, write lanes (zero for reads), and active write data.
     transactions: list[tuple[int, int, int]] = field(default_factory=list)
 
@@ -105,7 +114,7 @@ class Memory:
         self.transactions.append((address, enables, data & mask))
 
     def bus_error(self, address: int) -> bool:
-        return address in self.bus_error_region
+        return any(address in region for region in self.bus_error_regions)
 
     def lane_of(self, offset: int) -> int:
         return 3 - offset if self.big_endian else offset
@@ -146,6 +155,7 @@ class Machine:
     memory: Memory
     pc: int
     halt_address: int
+    profile: Profile = Profile.R2000
     registers: list[int] = field(default_factory=lambda: [0] * 32)
     hi: int = 0
     lo: int = 0
@@ -182,6 +192,10 @@ class Machine:
             if self.retired >= limit:
                 raise RuntimeError(f"no halt after {limit} instructions")
             self.step()
+
+    @property
+    def has_tlb(self) -> bool:
+        return self.profile is Profile.R2000
 
     @property
     def user_mode(self) -> bool:
@@ -257,7 +271,7 @@ class Machine:
             COP0_STATUS: self.status,
             COP0_CAUSE: self.cause,
             COP0_EXCEPTION_PROGRAM_COUNTER: self.exception_program_counter,
-            COP0_PROCESSOR_ID: PROCESSOR_ID,
+            COP0_PROCESSOR_ID: PLAYSTATION_PROCESSOR_ID if self.profile is Profile.PLAYSTATION else PROCESSOR_ID,
         }.get(register, 0)
 
     def write_cop0(self, register: int, value: int) -> None:
@@ -267,6 +281,8 @@ class Machine:
             self.software_interrupts = value >> 8 & 3
         elif register == COP0_EXCEPTION_PROGRAM_COUNTER:
             self.exception_program_counter = value
+        elif not self.has_tlb:
+            return
         elif register == COP0_INDEX:
             self.index = value >> 8 & 63
         elif register == COP0_ENTRY_LOW:
@@ -296,6 +312,8 @@ class Machine:
     def translate(self, address: int, store: bool) -> int:
         if address >> 29 in (4, 5):
             return address & 0x1FFF_FFFF
+        if not self.has_tlb:
+            return address
         position = self.matching_entry(address >> 12)
         code = EXCEPTION_CODE_TLB_STORE if store else EXCEPTION_CODE_TLB_LOAD
         if position is None:
@@ -330,10 +348,13 @@ class Machine:
         rd = (word >> 11) & 31
         function_code = word & 63
         if word >> 25 & 1:
-            if function_code not in (TLBR, TLBWI, TLBWR, TLBP, RFE):
+            if function_code not in ((TLBR, TLBWI, TLBWR, TLBP, RFE) if self.has_tlb else (RFE,)):
                 raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
-        elif rs not in (0, 4):
+        elif rs not in (0, 4) or (rs == 0 and not self.has_tlb and rd in TLB_REGISTERS):
             raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)
+        elif rs == 0 and self.profile is Profile.PLAYSTATION and rd >= 16:
+            self.set(rt, 0)
+            return
         if not self.cop0_usable:
             raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE)
         if word >> 25 & 1:
@@ -529,7 +550,7 @@ class Machine:
                 self.memory.write(physical_address, size, rt_value)
         elif opcode == 0x10:
             self.cop0_instruction(word)
-        elif opcode in COPROCESSOR_OPCODES:
+        elif opcode in (PLAYSTATION_COPROCESSOR_OPCODES if self.profile is Profile.PLAYSTATION else COPROCESSOR_OPCODES):
             raise Trap(EXCEPTION_CODE_COPROCESSOR_UNUSABLE, coprocessor=opcode & 3)
         else:
             raise Trap(EXCEPTION_CODE_RESERVED_INSTRUCTION)

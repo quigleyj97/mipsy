@@ -5,6 +5,9 @@ use ieee.numeric_std.all;
 use work.mipsy_pkg.all;
 
 entity mips_cop0 is
+    generic(
+        PROFILE: processor_profile_t := PROFILE_R2000
+    );
     port(
         clk: in std_ulogic;
         reset: in std_ulogic;
@@ -44,6 +47,7 @@ entity mips_cop0 is
 end entity;
 
 architecture rtl of mips_cop0 is
+    constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
     constant STATUS_WRITABLE_BITS: std_ulogic_vector(31 downto 0) := x"F04FFF3F";
     constant STATUS_AT_RESET: std_ulogic_vector(31 downto 0) := x"00400000";
     constant STATUS_CACHE_ISOLATED: natural := 16;
@@ -70,6 +74,14 @@ architecture rtl of mips_cop0 is
     signal entry_low_register: std_ulogic_vector(31 downto 0);
     signal page_table_base: std_ulogic_vector(10 downto 0);
     signal bad_virtual_page_number: std_ulogic_vector(18 downto 0);
+
+    function profile_processor_id return std_ulogic_vector is
+    begin
+        if PROFILE = PROFILE_PLAYSTATION then
+            return PLAYSTATION_PROCESSOR_ID;
+        end if;
+        return PROCESSOR_ID;
+    end function;
 begin
 
     pending_interrupts <= hardware_interrupts & software_interrupts;
@@ -87,7 +99,7 @@ begin
         status_register when COP0_REGISTER_STATUS,
         cause_register when COP0_REGISTER_CAUSE,
         exception_program_counter_register when COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER,
-        PROCESSOR_ID when COP0_REGISTER_PROCESSOR_ID,
+        profile_processor_id when COP0_REGISTER_PROCESSOR_ID,
         (others => '0') when others;
 
     interrupt_requested <= '1' when status_register(0) = '1'
@@ -112,16 +124,72 @@ begin
                         else '0';
     tlb_write_index <= std_ulogic_vector(random_index) when cop0_operation = COP0_TLBWR else index_register;
 
-    process(clk)
-    begin
-        if rising_edge(clk) then
-            if reset = '1' or random_index = LAST_RANDOM_INDEX then
-                random_index <= FIRST_RANDOM_INDEX;
-            else
-                random_index <= random_index - 1;
+    tlb_registers: if HAS_TLB generate
+        process(clk)
+        begin
+            if rising_edge(clk) then
+                if reset = '1' or random_index = LAST_RANDOM_INDEX then
+                    random_index <= FIRST_RANDOM_INDEX;
+                else
+                    random_index <= random_index - 1;
+                end if;
             end if;
-        end if;
-    end process;
+        end process;
+
+        process(clk)
+        begin
+            if rising_edge(clk) then
+                if reset = '1' then
+                    index_register <= (others => '0');
+                    probe_failure <= '0';
+                    entry_high_register <= (others => '0');
+                    entry_low_register <= (others => '0');
+                    page_table_base <= (others => '0');
+                    bad_virtual_page_number <= (others => '0');
+                elsif exception_taken = '1' then
+                    if exception_code = EXCEPTION_CODE_TLB_MODIFICATION or exception_code = EXCEPTION_CODE_TLB_LOAD
+                       or exception_code = EXCEPTION_CODE_TLB_STORE then
+                        bad_virtual_page_number <= bad_virtual_address(30 downto 12);
+                        entry_high_register(31 downto 12) <= bad_virtual_address(31 downto 12);
+                    end if;
+                elsif isolated_load = '0' and operation_enable = '1' then
+                    case cop0_operation is
+                        when COP0_MTC0 =>
+                            case register_address is
+                                when COP0_REGISTER_INDEX =>
+                                    index_register <= write_data(13 downto 8);
+                                when COP0_REGISTER_ENTRY_LOW =>
+                                    entry_low_register <= write_data and ENTRY_LOW_WRITABLE_BITS;
+                                when COP0_REGISTER_CONTEXT =>
+                                    page_table_base <= write_data(31 downto 21);
+                                when COP0_REGISTER_ENTRY_HIGH =>
+                                    entry_high_register <= write_data and ENTRY_HIGH_WRITABLE_BITS;
+                                when others =>
+                                    null;
+                            end case;
+                        when COP0_TLBR =>
+                            entry_high_register <= tlb_read_entry_high;
+                            entry_low_register <= tlb_read_entry_low;
+                        when COP0_TLBP =>
+                            probe_failure <= not probe_hit;
+                            if probe_hit = '1' then
+                                index_register <= probe_index;
+                            end if;
+                        when others =>
+                            null;
+                    end case;
+                end if;
+            end if;
+        end process;
+    else generate
+        random_index <= (others => '0');
+        index_register <= (others => '0');
+        probe_failure <= '0';
+        entry_high_register <= (others => '0');
+        entry_low_register <= (others => '0');
+        page_table_base <= (others => '0');
+        bad_virtual_page_number <= (others => '0');
+    end generate;
 
     process(clk)
     begin
@@ -134,12 +202,6 @@ begin
                 cause_coprocessor <= "00";
                 exception_program_counter_register <= (others => '0');
                 bad_virtual_address_register <= (others => '0');
-                index_register <= (others => '0');
-                probe_failure <= '0';
-                entry_high_register <= (others => '0');
-                entry_low_register <= (others => '0');
-                page_table_base <= (others => '0');
-                bad_virtual_page_number <= (others => '0');
             elsif exception_taken = '1' then
                 status_register(5 downto 0) <= status_register(3 downto 0) & "00";
                 if exception_tlb_multiple_match = '1' then
@@ -151,11 +213,6 @@ begin
                 exception_program_counter_register <= exception_program_counter;
                 if bad_virtual_address_valid = '1' then
                     bad_virtual_address_register <= bad_virtual_address;
-                end if;
-                if exception_code = EXCEPTION_CODE_TLB_MODIFICATION or exception_code = EXCEPTION_CODE_TLB_LOAD
-                   or exception_code = EXCEPTION_CODE_TLB_STORE then
-                    bad_virtual_page_number <= bad_virtual_address(30 downto 12);
-                    entry_high_register(31 downto 12) <= bad_virtual_address(31 downto 12);
                 end if;
             elsif isolated_load = '1' then
                 status_register(STATUS_CACHE_MISS) <= '1';
@@ -170,29 +227,14 @@ begin
                                 software_interrupts <= write_data(9 downto 8);
                             when COP0_REGISTER_EXCEPTION_PROGRAM_COUNTER =>
                                 exception_program_counter_register <= write_data;
-                            when COP0_REGISTER_INDEX =>
-                                index_register <= write_data(13 downto 8);
-                            when COP0_REGISTER_ENTRY_LOW =>
-                                entry_low_register <= write_data and ENTRY_LOW_WRITABLE_BITS;
-                            when COP0_REGISTER_CONTEXT =>
-                                page_table_base <= write_data(31 downto 21);
-                            when COP0_REGISTER_ENTRY_HIGH =>
-                                entry_high_register <= write_data and ENTRY_HIGH_WRITABLE_BITS;
                             when others =>
                                 null;
                         end case;
                     when COP0_RFE =>
                         status_register(3 downto 0) <= status_register(5 downto 2);
-                    when COP0_TLBR =>
-                        entry_high_register <= tlb_read_entry_high;
-                        entry_low_register <= tlb_read_entry_low;
                     when COP0_TLBP =>
-                        probe_failure <= not probe_hit;
                         if probe_multiple_match = '1' then
                             status_register(STATUS_TLB_SHUTDOWN) <= '1';
-                        end if;
-                        if probe_hit = '1' then
-                            index_register <= probe_index;
                         end if;
                     when others =>
                         null;
