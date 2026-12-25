@@ -118,6 +118,15 @@ MUTATIONS = (
              "ex_rt_current_value <= mem_result when", "ex_rt_current_value <= mem.execute_result when"),
     Mutation("held branch sees new value", "core_playstation", "load_delay_slots", "core",
              "id_rs_operand <= load_delay_value when ex.valid = '0'", "id_rs_operand <= load_delay_value when false"),
+    Mutation("PlayStation isolated access blocked", "core_playstation", "isolated_accesses_reach_bus", "core",
+             "isolation_blocks_data_bus <= '0' when FORWARDS_ISOLATED_ACCESSES else cache_isolated;",
+             "isolation_blocks_data_bus <= cache_isolated;"),
+    Mutation("PlayStation isolated flag missing", "core_playstation", "isolated_accesses_reach_bus", "core",
+             "data_isolated <= '1' when FORWARDS_ISOLATED_ACCESSES and cache_isolated = '1'",
+             "data_isolated <= '1' when false"),
+    Mutation("R2000 isolated access forwarded", "core", "isolated_cache", "core",
+             "isolation_blocks_data_bus <= '0' when FORWARDS_ISOLATED_ACCESSES else cache_isolated;",
+             "isolation_blocks_data_bus <= '0';"),
 )
 
 TESTBENCHES = {

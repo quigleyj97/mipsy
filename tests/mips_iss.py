@@ -132,6 +132,7 @@ class Memory:
     big_endian: bool
     bytes_: dict[int, int] = field(default_factory=dict)
     bus_error_regions: tuple[range, ...] = ()
+    isolated_cache: Memory | None = None
     # Physical address, write lanes (zero for reads), and active write data.
     transactions: list[tuple[int, int, int]] = field(default_factory=list)
 
@@ -400,13 +401,28 @@ class Machine:
     def cache_isolated(self) -> bool:
         return bool(self.status & STATUS_CACHE_ISOLATED)
 
+    def data_memory(self) -> Memory | None:
+        if not self.cache_isolated:
+            return self.memory
+        if self.profile is Profile.PLAYSTATION:
+            assert self.memory.isolated_cache is not None
+            return self.memory.isolated_cache
+        return None
+
+    def record_load(self, physical_address: int) -> None:
+        target = self.data_memory()
+        if target is not None:
+            target.record_request(physical_address)
+
     def load(self, physical_address: int, size: int) -> int:
         if self.cache_isolated:
             self.status |= STATUS_CACHE_MISS
+        target = self.data_memory()
+        if target is None:
             return 0
-        if self.memory.bus_error(physical_address):
+        if target.bus_error(physical_address):
             raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
-        return self.memory.read(physical_address, size)
+        return target.read(physical_address, size)
 
     def cop0_instruction(self, word: int) -> None:
         rs = (word >> 21) & 31
@@ -468,19 +484,19 @@ class Machine:
         self.check_data_address(address, 4, store=store)
         physical_address = self.translate(address, store=store)
         if not store:
-            if not self.cache_isolated:
-                self.memory.record_request(physical_address)
+            self.record_load(physical_address)
             self.coprocessor2.write(rt, self.load(physical_address, 4))
             return
-        if self.cache_isolated:
+        target = self.data_memory()
+        if target is None:
             return
         data = self.coprocessor2.read(rt)
-        self.memory.record_request(physical_address, 0xF, data)
-        if self.memory.bus_error(physical_address):
+        target.record_request(physical_address, 0xF, data)
+        if target.bus_error(physical_address):
             raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
-        if physical_address == self.halt_address:
+        if target is self.memory and physical_address == self.halt_address:
             self.halted = True
-        self.memory.write(physical_address, 4, data)
+        target.write(physical_address, 4, data)
 
     def unaligned(self, opcode: int, address: int, rt_value: int) -> int:
         offset = address & 3
@@ -628,8 +644,7 @@ class Machine:
             size = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2}.get(opcode, 4)
             self.check_data_address(address, 1 if opcode in (0x22, 0x26) else size, store=False)
             physical_address = self.translate(address, store=False)
-            if not self.cache_isolated:
-                self.memory.record_request(physical_address)
+            self.record_load(physical_address)
             if opcode in (0x22, 0x26):
                 self.set_delayed(rt, self.unaligned(opcode, physical_address, self.registers[rt]))
             else:
@@ -640,7 +655,8 @@ class Machine:
             size = {0x28: 1, 0x29: 2, 0x2B: 4}.get(opcode, 1)
             self.check_data_address(address, size, store=True)
             physical_address = self.translate(address, store=True)
-            if self.cache_isolated:
+            target = self.data_memory()
+            if target is None:
                 return None
             if opcode in (0x2A, 0x2E):
                 lanes, data = self.unaligned_write(opcode, physical_address, rt_value)
@@ -649,15 +665,15 @@ class Machine:
                 lane = 4 - size - offset if self.memory.big_endian else offset
                 lanes = ((1 << size) - 1) << lane
                 data = rt_value << (8 * lane)
-            self.memory.record_request(physical_address, lanes, data)
-            if self.memory.bus_error(physical_address):
+            target.record_request(physical_address, lanes, data)
+            if target.bus_error(physical_address):
                 raise Trap(EXCEPTION_CODE_DATA_BUS_ERROR)
-            if physical_address == self.halt_address:
+            if target is self.memory and physical_address == self.halt_address:
                 self.halted = True
             if opcode in (0x2A, 0x2E):
-                self.memory.bus_write(physical_address, lanes, data)
+                target.bus_write(physical_address, lanes, data)
             else:
-                self.memory.write(physical_address, size, rt_value)
+                target.write(physical_address, size, rt_value)
         elif opcode in (0x32, 0x3A) and self.profile is Profile.PLAYSTATION:
             self.cop2_memory(opcode, (rs_value + signed_immediate) & MASK, rt)
         elif opcode == 0x10:

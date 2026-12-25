@@ -34,6 +34,7 @@ PROFILE = Profile(os.environ.get("MIPSY_PROFILE", Profile.R2000.value))
 HAS_TLB = PROFILE is Profile.R2000
 HAS_COP2 = PROFILE is Profile.PLAYSTATION
 LOAD_DELAY = PROFILE is Profile.PLAYSTATION
+FORWARDS_ISOLATED_ACCESSES = PROFILE is Profile.PLAYSTATION
 RESET_VECTOR = 0xBFC0_0000
 KERNEL_CODE_BASE = 0xBFC0_1000
 DATA_BASE = 0x4000
@@ -210,10 +211,18 @@ clear_tlb:
     """
 
 
+def new_memory() -> Memory:
+    return Memory(
+        BIG_ENDIAN,
+        bus_error_regions=BUS_ERROR_REGIONS,
+        isolated_cache=Memory(BIG_ENDIAN) if FORWARDS_ISOLATED_ACCESSES else None,
+    )
+
+
 def build_memory(
     program: str, data: dict[int, int], code_base: int = KERNEL_CODE_BASE, mappings: Mappings = WIRED_MAPPINGS
 ) -> Memory:
-    memory = Memory(BIG_ENDIAN, bus_error_regions=BUS_ERROR_REGIONS)
+    memory = new_memory()
     memory.load_words(physical_address(RESET_VECTOR), assemble(boot_source(code_base, mappings), RESET_VECTOR))
     for offset, word in enumerate(assemble(f"{PROLOGUE}\n{program}\n{EPILOGUE}", code_base)):
         memory.load_words(code_physical_address(code_base + 4 * offset, mappings), [word])
@@ -338,7 +347,9 @@ async def clocked_run(
         )
         data_address = dut.data_address.value.to_unsigned() if read or enables else 0
         write_data = dut.data_write_data.value.to_unsigned() if enables else 0
-        error = bool(read or enables) and memory.bus_error(data_address)
+        isolated = FORWARDS_ISOLATED_ACCESSES and bool(read or enables) and bool(int(dut.data_isolated.value))
+        target = memory.isolated_cache if isolated and memory.isolated_cache is not None else memory
+        error = bool(read or enables) and target.bus_error(data_address)
         if requests is not None and cycle >= reset_cycles:
             if fetch:
                 requests.append(("instruction", instruction_address, int(dut.instruction_cacheable.value)))
@@ -360,12 +371,12 @@ async def clocked_run(
         if not data_waiting:
             data_response = None
         if read or enables:
-            memory.record_request(data_address, enables, write_data)
-            data_read = memory.bus_read(data_address) if read and not error else BUS_TIMING.idle_data()
+            target.record_request(data_address, enables, write_data)
+            data_read = target.bus_read(data_address) if read and not error else BUS_TIMING.idle_data()
             data_response = BusResponse(data_read, error, BUS_TIMING.wait_cycles())
         if enables and not error:
-            memory.bus_write(data_address, enables, write_data)
-            if data_address & ~3 == HALT_ADDRESS:
+            target.bus_write(data_address, enables, write_data)
+            if target is memory and data_address & ~3 == HALT_ADDRESS:
                 await ClockCycles(dut.clk, 4)
                 return cycle - reset_cycles
         if fetch:
@@ -402,8 +413,15 @@ async def compare_with_reference(
     assert coprocessor.commands == machine.coprocessor2.commands, "COP2 commands differ from the reference model"
     assert coprocessor.registers == machine.coprocessor2.registers, "COP2 registers differ from the reference model"
 
+    compare_memories("memory", reference, hardware)
+    if reference.isolated_cache is not None and hardware.isolated_cache is not None:
+        compare_memories("isolated cache", reference.isolated_cache, hardware.isolated_cache)
+    return hardware
+
+
+def compare_memories(name: str, reference: Memory, hardware: Memory) -> None:
     for index, (want, seen) in enumerate(zip_longest(reference.transactions, hardware.transactions)):
-        assert want == seen, f"data bus request {index} (address, lanes, data): expected {want}, got {seen}"
+        assert want == seen, f"{name} request {index} (address, lanes, data): expected {want}, got {seen}"
 
     expected, got = reference.nonzero(), hardware.nonzero()
     differences = sorted(
@@ -413,8 +431,7 @@ async def compare_with_reference(
         f"{address:#010x}: got {got.get(address, 0):#04x}, expected {expected.get(address, 0):#04x}"
         for address in differences
     ]
-    assert not differences, "memory differs from the reference model:\n" + "\n".join(report[:40])
-    return hardware
+    assert not differences, f"{name} differs from the reference model:\n" + "\n".join(report[:40])
 
 
 def exception_log(memory: Memory) -> list[dict[str, int]]:
@@ -1514,7 +1531,7 @@ async def random_coprocessor2_programs(dut: DUT) -> None:
         await check_program(dut, program, data)
 
 
-@cocotb.test()
+@cocotb.test(skip=FORWARDS_ISOLATED_ACCESSES)
 async def isolated_cache(dut: DUT) -> None:
     memory = await check_program(dut, """
         li $s0, 0x00410000
@@ -1567,6 +1584,35 @@ async def isolated_cache(dut: DUT) -> None:
     assert dumped_register(memory, 21) == 0x0043_0000
     assert dumped_register(memory, 22) == 0x89AB_CDEF
     assert dumped_register(memory, 23) == 0x0042_0000
+
+
+@cocotb.test(skip=not FORWARDS_ISOLATED_ACCESSES)
+async def isolated_accesses_reach_bus(dut: DUT) -> None:
+    memory = build_memory("""
+        li $s0, 0x00410000
+        li $s1, 0x00400000
+        li $s2, 0x89abcdef
+        sw $s2, 0x4000($0)
+        mtc0 $s0, $12
+        sw $s1, 0x4000($0)
+        sb $s2, 0x4005($0)
+        lw $t0, 0x4000($0)
+        lw $t1, 0x4004($0)
+        lw $t2, 0x4008($0)
+        mfc0 $t3, $12
+        mtc0 $s1, $12
+        lw $t4, 0x4000($0)
+    """, {})
+    await compare_with_reference(dut, memory)
+    assert memory.isolated_cache is not None
+    assert exception_log(memory) == []
+    assert memory.read(0x4000, 4) == 0x89AB_CDEF
+    assert memory.isolated_cache.read(0x4000, 4) == 0x0040_0000
+    assert memory.isolated_cache.read(0x4005, 1) == 0xEF
+    assert [address for address, _, _ in memory.isolated_cache.transactions] == [0x4000, 0x4005, 0x4000, 0x4004, 0x4008]
+    assert [dumped_register(memory, register) for register in range(8, 13)] == [
+        0x0040_0000, 0xEF << (16 if BIG_ENDIAN else 8), 0, 0x0049_0000, 0x89AB_CDEF
+    ]
 
 
 @cocotb.test()
@@ -1768,7 +1814,7 @@ def tlb_shutdown_memory(program: str, first_index: int = 9, second_index: int = 
         {program}
         {TLB_SHUTDOWN_HALT}
     """
-    memory = Memory(BIG_ENDIAN, bus_error_regions=BUS_ERROR_REGIONS)
+    memory = new_memory()
     memory.load_words(physical_address(RESET_VECTOR), assemble(source, RESET_VECTOR))
     memory.write(0x4000, 4, 0x1234_5678)
     return memory

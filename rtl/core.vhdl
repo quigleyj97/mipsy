@@ -21,6 +21,7 @@ entity mips_core is
         instruction_wait: in std_ulogic := '0';
         data_address: out std_ulogic_vector(31 downto 0);
         data_cacheable: out std_ulogic;
+        data_isolated: out std_ulogic;
         data_read_enable: out std_ulogic;
         data_byte_enable: out std_ulogic_vector(3 downto 0);
         data_write_data: out std_ulogic_vector(31 downto 0);
@@ -41,6 +42,7 @@ end entity;
 
 architecture rtl of mips_core is
     constant HAS_TLB: boolean := PROFILE = PROFILE_R2000;
+    constant FORWARDS_ISOLATED_ACCESSES: boolean := PROFILE = PROFILE_PLAYSTATION;
 
     subtype word_t is std_ulogic_vector(31 downto 0);
     subtype register_address_t is std_ulogic_vector(4 downto 0);
@@ -119,7 +121,7 @@ architecture rtl of mips_core is
         valid: std_ulogic;
         pc: word_t;
         in_delay_slot: std_ulogic;
-        cache_isolated: std_ulogic;
+        isolation_blocks_data_bus: std_ulogic;
         write_register: register_address_t;
         execute_result: word_t;
         rt_value: word_t;
@@ -132,7 +134,7 @@ architecture rtl of mips_core is
         valid => '0',
         pc => (others => '0'),
         in_delay_slot => '0',
-        cache_isolated => '0',
+        isolation_blocks_data_bus => '0',
         write_register => (others => '0'),
         execute_result => (others => '0'),
         rt_value => (others => '0'),
@@ -301,6 +303,7 @@ architecture rtl of mips_core is
     signal cop0_read_data: word_t;
     signal interrupt_requested: std_ulogic;
     signal cache_isolated: std_ulogic;
+    signal isolation_blocks_data_bus: std_ulogic;
     signal tlb_shutdown: std_ulogic;
     signal kernel_mode: std_ulogic;
     signal cop0_usable: std_ulogic;
@@ -934,9 +937,11 @@ begin
 
     data_address <= translated_address(ex_data_address, data_lookup_entry_low(31 downto 12));
     data_cacheable <= cacheable(ex_data_address, data_lookup_entry_low(11));
-    data_request <= '1' when ex_commits = '1' and cache_isolated = '0' and ex.memory_operation /= MEMORY_NONE else '0';
-    data_read_enable <= '1' when ex_commits = '1' and cache_isolated = '0' and is_load(ex.memory_operation) else '0';
-    data_byte_enable <= ex_byte_enable when ex_commits = '1' and cache_isolated = '0' else "0000";
+    isolation_blocks_data_bus <= '0' when FORWARDS_ISOLATED_ACCESSES else cache_isolated;
+    data_isolated <= '1' when FORWARDS_ISOLATED_ACCESSES and cache_isolated = '1' and data_request = '1' else '0';
+    data_request <= '1' when ex_commits = '1' and isolation_blocks_data_bus = '0' and ex.memory_operation /= MEMORY_NONE else '0';
+    data_read_enable <= '1' when ex_commits = '1' and isolation_blocks_data_bus = '0' and is_load(ex.memory_operation) else '0';
+    data_byte_enable <= ex_byte_enable when ex_commits = '1' and isolation_blocks_data_bus = '0' else "0000";
     ex_isolated_load <= '1' when ex_commits = '1' and cache_isolated = '1' and is_load(ex.memory_operation) else '0';
 
     process(clk)
@@ -949,7 +954,7 @@ begin
                     valid => '1',
                     pc => ex.pc,
                     in_delay_slot => ex.in_delay_slot,
-                    cache_isolated => cache_isolated,
+                    isolation_blocks_data_bus => isolation_blocks_data_bus,
                     write_register => ex.write_register,
                     execute_result => ex_execute_result,
                     rt_value => ex_rt_value,
@@ -966,9 +971,9 @@ begin
         end if;
     end process;
 
-    mem_bus_error <= mem.valid = '1' and mem.memory_operation /= MEMORY_NONE and mem.cache_isolated = '0'
+    mem_bus_error <= mem.valid = '1' and mem.memory_operation /= MEMORY_NONE and mem.isolation_blocks_data_bus = '0'
                      and response_bus_error = '1';
-    mem_read_data <= (others => '0') when mem.cache_isolated = '1' else response_read_data;
+    mem_read_data <= (others => '0') when mem.isolation_blocks_data_bus = '1' else response_read_data;
 
     u_load: entity work.mips_load_store
         generic map(BIG_ENDIAN => BIG_ENDIAN)
